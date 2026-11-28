@@ -81,7 +81,15 @@ struct MonitorTests {
         try PrivateFiles.write(a.data, to: authFile)
         let updated = try bundle("a@example.invalid", refresh: "fixture-new-native", refreshed: "2026-10-11T01:00:00Z", subscriptionExpiry: "2030-03-17T17:46:40Z")
         let saveStore = FakeVault(initial)
-        let retryMonitor = Monitor(authURL: authFile, statusURL: status, load: { saveStore.value }, save: saveStore.save, read: { _ in use }, running: { false })
+        let billingReads = Counter()
+        let currentBillingDate = Date(timeIntervalSince1970: 1_900_086_400)
+        let billedUsage = Usage(plan: use.plan, windows: use.windows, checkedAt: use.checkedAt, subscriptionExpiresAt: currentBillingDate)
+        let retryMonitor = Monitor(authURL: authFile, statusURL: status, load: { saveStore.value }, save: saveStore.save,
+            read: { auth in
+                guard try auth.identity.id == a.identity.id else { return use }
+                await billingReads.increment()
+                return await billingReads.count == 1 ? billedUsage : use
+            }, running: { false })
         let beforeUpdate = await retryMonitor.snapshot(); saveStore.failures = 1
         check(beforeUpdate.accounts.first(where: { $0.current })?.subscriptionExpiresAt == nil,
               "missing native subscription expiry stays absent")
@@ -91,12 +99,21 @@ struct MonitorTests {
         check(saveStore.value.accounts[0].auth == a, "failed capture must not commit only in memory")
         let retried = await retryMonitor.snapshot()
         check(saveStore.value.accounts[0].auth == updated, "next capture retries Keychain save")
-        let current = retried.accounts.first(where: { $0.current })
-        check(try current?.id == a.identity.id && current?.subscriptionExpiresAt == Date(timeIntervalSince1970: 1_900_000_000),
-              "updated native auth publishes subscription expiry on the same account")
-        let updatedStatus = try JSONDecoder().decode(Snapshot.self, from: JSONEncoder().encode(retried))
-        check(updatedStatus.accounts.first(where: { $0.current })?.subscriptionExpiresAt == current?.subscriptionExpiresAt,
-              "status serialization retains subscription expiry")
+        check(retried.accounts.first(where: \.current)?.subscriptionExpiresAt == nil,
+              "a fresh login may carry the previous plan date and cannot set the displayed expiry")
+        let billingRefreshed = await retryMonitor.refresh(force: true)
+        let current = billingRefreshed.accounts.first(where: \.current)
+        check(try current?.id == a.identity.id && current?.subscriptionExpiresAt == currentBillingDate,
+              "refresh displays the verified billing date for the current account")
+        check(billingRefreshed.accounts.first(where: { !$0.current })?.subscriptionExpiresAt == nil,
+              "verified billing dates do not cross accounts")
+        let updatedStatus = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: status))
+        check(updatedStatus.accounts.first(where: \.current)?.subscriptionExpiresAt == currentBillingDate,
+              "persisted status includes the verified billing date")
+        let withoutBilling = await retryMonitor.refresh(force: true)
+        check(withoutBilling.accounts.first(where: \.current)?.subscriptionExpiresAt == nil &&
+              withoutBilling.accounts.first(where: \.current)?.usage?.ordinaryRemaining == 60,
+              "unavailable billing leaves the date unknown and usage available")
 
         try PrivateFiles.write(a.data, to: authFile)
         let rotated = try b.replacingTokens(["refresh_token": "fixture-rotated", "access_token": "fixture-new-access"])
@@ -304,7 +321,7 @@ struct MonitorTests {
         let detailed = ResetAllowance(availableCount: 1, applicableCount: 1, credits: [resetCredit])
         let summary = ResetAllowance(availableCount: 1, applicableCount: 1, credits: nil)
         let fullWithDetails = Usage(plan: full.plan, windows: full.windows, checkedAt: full.checkedAt,
-                                    resetAllowance: detailed, activation: observation)
+                                    resetAllowance: detailed, activation: observation, subscriptionExpiresAt: currentBillingDate)
         let readbackMonitor = Monitor(authURL: authFile, statusURL: status, load: { activationStore.value }, save: activationStore.save,
             read: { _ in await initialCount.increment(); return fullWithDetails }, readback: { _ in
                 await readbackCount.increment()
@@ -319,6 +336,7 @@ struct MonitorTests {
         let initialReads = await initialCount.count, directReads = await readbackCount.count
         check(initialReads == 1 && directReads == 2 && confirmed == boundary, "two direct reads confirm a fixed boundary even when sending is blocked")
         check(readbackSnapshot.accounts.first?.usage?.resetAllowance?.credits == [resetCredit], "direct readbacks retain compatible reset expiry details")
+        check(readbackSnapshot.accounts.first?.subscriptionExpiresAt == currentBillingDate, "quota-only readbacks retain the verified billing date")
 
         let captureFailureURL = folder.appendingPathComponent("capture-failure.json")
         let captureFailureMonitor = Monitor(authURL: authFile, statusURL: captureFailureURL,
@@ -453,6 +471,112 @@ struct MonitorTests {
         verify(try PrivateFiles.read(backup) == original, "repeat switches preserve the rollback copy")
         verify(try NativeChatReferences.check(profile: profile)?.missingRecords == 0, "verified switches have no eligible missing flags")
         verify(try Data(contentsOf: dbPath) == dbBytes && Data(contentsOf: chatFile) == transcript, "index and chat content are byte-identical after all switches")
+
+        let sqlite = profile.appendingPathComponent(".codex-global-state.sqlite")
+        let sqliteBefore = try settingsRows(from: original)
+        let sqliteExpected = try settingsRows(from: expected)
+        try createSettings(at: sqlite, rows: sqliteBefore)
+        let unknownSchema = try Data(contentsOf: sqlite)
+        verify(try NativeChatReferences.check(profile: profile) == nil,
+               "an unknown settings schema does not fall back to the stale JSON store")
+        verify(try NativeChatReferences.apply(profile: profile, support: support, isRunning: { false }) == nil &&
+               Data(contentsOf: sqlite) == unknownSchema && PrivateFiles.read(globalState) == expected,
+               "an unknown settings schema is left unchanged")
+        try confirmFixtureSettingsVersion(at: sqlite)
+        let sqliteBytes = try Data(contentsOf: sqlite)
+        verify(try NativeChatReferences.check(profile: profile) == preview,
+               "the migrated settings database takes precedence over the already repaired JSON copy")
+        do {
+            try NativeChatReferences.apply(profile: profile, support: support, isRunning: { true })
+            preconditionFailure("active desktop must prohibit SQLite repair")
+        } catch PotetoError.running { count += 1 }
+        verify(try Data(contentsOf: sqlite) == sqliteBytes, "the active desktop guard writes no settings")
+        var sqliteProcessChecks = 0
+        do {
+            try NativeChatReferences.apply(profile: profile, support: support) {
+                sqliteProcessChecks += 1
+                return sqliteProcessChecks == 3
+            }
+            preconditionFailure("desktop relaunch during the SQLite repair must leave no partial flags")
+        } catch PotetoError.running { count += 1 }
+        verify(try readSettings(sqlite) == sqliteBefore, "native relaunch rolls back all pending inserts")
+
+        let oldProjectSnapshot = Data("{\"electron-account-renderer-state-v2\":{}}".utf8)
+        try PrivateFiles.write(oldProjectSnapshot, to: globalState)
+        let migratedSwitch = try await monitor.switchAccount(accounts[1].identity.id)
+        verify(try migratedSwitch.accounts.first(where: \.current)?.id == accounts[1].identity.id,
+               "native shared project state keeps a stale legacy project snapshot from blocking a switch")
+        verify(try readSettings(sqlite) == sqliteExpected, "switching inserts only missing native SQLite flags")
+        verify(try NativeChatReferences.check(profile: profile)?.missingRecords == 0, "all three SQLite account scopes are repaired")
+        let sqliteRepaired = try Data(contentsOf: sqlite)
+        _ = try await monitor.switchAccount(accounts[2].identity.id)
+        verify(try Data(contentsOf: sqlite) == sqliteRepaired && PrivateFiles.read(globalState) == oldProjectSnapshot,
+               "repeat switching leaves both stores byte-identical")
+        verify(try Data(contentsOf: dbPath) == dbBytes && Data(contentsOf: chatFile) == transcript,
+               "SQLite repair preserves the thread index and transcript")
         return count
+    }
+
+    private static func settingsRows(from data: Data) throws -> [[String]] {
+        guard let state = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw PotetoError.projectState
+        }
+        func row(_ scope: String, _ key: String, _ value: Any) throws -> [String] {
+            let json = try JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys])
+            return [scope, key, String(decoding: json, as: UTF8.self)]
+        }
+        var rows: [[String]] = []
+        for (key, value) in state {
+            if key.hasPrefix("electron-owner-atoms:"), let atoms = value as? [String: Any] {
+                for (name, atom) in atoms { rows.append(try row(key, name, atom)) }
+            } else {
+                rows.append(try row("global", key, value))
+            }
+        }
+        return rows.sorted { $0.lexicographicallyPrecedes($1) }
+    }
+
+    private static func createSettings(at url: URL, rows: [[String]]) throws {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open(url.path, &db) == SQLITE_OK else { throw PotetoError.privateFile }
+        let schema = """
+        CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope,key)) WITHOUT ROWID;
+        PRAGMA user_version=2;
+        """
+        guard sqlite3_exec(db, schema, nil, nil, nil) == SQLITE_OK else { throw PotetoError.projectState }
+        for row in rows {
+            let values = row.map { "'" + $0.replacingOccurrences(of: "'", with: "''") + "'" }.joined(separator: ",")
+            guard sqlite3_exec(db, "INSERT INTO settings VALUES (\(values))", nil, nil, nil) == SQLITE_OK else {
+                throw PotetoError.changed
+            }
+        }
+    }
+
+    private static func confirmFixtureSettingsVersion(at url: URL) throws {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+              sqlite3_exec(db, "PRAGMA user_version=1", nil, nil, nil) == SQLITE_OK else {
+            throw PotetoError.projectState
+        }
+    }
+
+    private static func readSettings(_ url: URL) throws -> [[String]] {
+        var db: OpaquePointer?, query: OpaquePointer?
+        defer { sqlite3_close(db) }
+        defer { sqlite3_finalize(query) }
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+              sqlite3_prepare_v2(db, "SELECT scope,key,value FROM settings ORDER BY scope,key", -1, &query, nil) == SQLITE_OK else {
+            throw PotetoError.projectState
+        }
+        var rows: [[String]] = []
+        var result = sqlite3_step(query)
+        while result == SQLITE_ROW {
+            rows.append((0...2).map { String(cString: sqlite3_column_text(query, Int32($0))) })
+            result = sqlite3_step(query)
+        }
+        guard result == SQLITE_DONE else { throw PotetoError.changed }
+        return rows
     }
 }

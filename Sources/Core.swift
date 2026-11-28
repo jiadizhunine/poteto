@@ -40,7 +40,6 @@ struct Identity: Codable, Equatable, Sendable {
     let email: String
     let workspace: String
     let plan: String?
-    var subscriptionExpiresAt: Date? = nil
 }
 
 struct NativeAccountDescriptor: Equatable {
@@ -104,8 +103,7 @@ struct AuthBundle: Codable, Equatable, Sendable {
             let email = safeLabel(claims["email"]) ?? subject
             let idData = try JSONSerialization.data(withJSONObject: [email.lowercased(), workspace])
             return Identity(id: idData.base64EncodedString(), email: email, workspace: workspace,
-                            plan: safeLabel(namespace["chatgpt_plan_type"], max: 60),
-                            subscriptionExpiresAt: serviceDate(namespace["chatgpt_subscription_active_until"] as? String))
+                            plan: safeLabel(namespace["chatgpt_plan_type"], max: 60))
         }
     }
     var refreshedAt: Date? {
@@ -282,9 +280,12 @@ struct Usage: Codable, Sendable {
     let credits: CreditBalance?
     var resetAllowance: ResetAllowance?
     var activation: ActivationObservation?
+    var subscriptionExpiresAt: Date?
     var ordinaryRemaining: Double? { windows.filter(\.ordinary).map(\.remaining).min() }
-    init(plan: String?, windows: [UsageWindow], checkedAt: Date, credits: CreditBalance? = nil, resetAllowance: ResetAllowance? = nil, activation: ActivationObservation? = nil) {
+    init(plan: String?, windows: [UsageWindow], checkedAt: Date, credits: CreditBalance? = nil, resetAllowance: ResetAllowance? = nil,
+         activation: ActivationObservation? = nil, subscriptionExpiresAt: Date? = nil) {
         self.activation = activation
+        self.subscriptionExpiresAt = subscriptionExpiresAt
         self.plan = plan; self.windows = windows; self.checkedAt = checkedAt
         self.credits = credits; self.resetAllowance = resetAllowance
     }
@@ -304,6 +305,33 @@ func serviceDate(_ value: Any?) -> Date? {
     if let date = formatter.date(from: text) { return date }
     formatter.formatOptions = [.withInternetDateTime]; return formatter.date(from: text)
 }
+
+func parseSubscriptionPeriodEnd(_ data: Data, for owner: NativeAccountDescriptor) throws -> Date? {
+    guard data.count <= 262_144 else { throw PotetoError.malformed }
+    var keys = UniqueJSONKeys(bytes: Array(data))
+    try keys.validate()
+    guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let accounts = root["accounts"] as? [String: Any] else { throw PotetoError.malformed }
+    guard let selected = accounts[owner.accountId] as? [String: Any],
+          let account = selected["account"] as? [String: Any],
+          account["account_id"] as? String == owner.accountId,
+          account["account_user_id"] as? String == "\(owner.userId)__\(owner.accountId)",
+          selected["can_access_with_session"] as? Bool != false,
+          account["is_deactivated"] as? Bool != true else { throw PotetoError.wrongIdentity }
+    guard let entitlement = selected["entitlement"] as? [String: Any],
+          let active = entitlement["has_active_subscription"] as? NSNumber,
+          CFGetTypeID(active) == CFBooleanGetTypeID() else { throw PotetoError.malformed }
+    guard active.boolValue, account["plan_type"] as? String != "free",
+          entitlement["is_delinquent"] as? Bool != true else { return nil }
+    if let change = entitlement["scheduled_plan_change"] as? [String: Any] {
+        return serviceDate(change["changes_at"] as? String)
+    }
+    if let renewal = serviceDate(entitlement["renews_at"] as? String) { return renewal }
+    let lastSubscription = selected["last_active_subscription"] as? [String: Any]
+    guard lastSubscription?["will_renew"] as? Bool == false else { return nil }
+    return serviceDate(entitlement["expires_at"] as? String) ?? serviceDate(entitlement["cancels_at"] as? String)
+}
+
 func parseBalance(_ raw: Any?) -> CreditBalance? {
     guard let raw = raw as? [String: Any] else { return nil }
     let unlimited = (raw["unlimited"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
@@ -488,6 +516,7 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 enum OfficialHTTP {
     static let usage = URL(string: "https://chatgpt.com/backend-api/wham/usage")!
     static let resetCredits = URL(string: "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits")!
+    private static let accountCheck = URL(string: "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27")!
     static let token = URL(string: "https://auth.openai.com/oauth/token")!
     static let delegate = NoRedirect()
     static let session: URLSession = {
@@ -496,7 +525,7 @@ enum OfficialHTTP {
         return URLSession(configuration: c, delegate: delegate, delegateQueue: nil)
     }()
     static func response(_ request: URLRequest) async throws -> (Int, Data, Date?) {
-        guard (request.httpMethod == "GET" && (request.url == usage || request.url == resetCredits)) ||
+        guard (request.httpMethod == "GET" && (request.url == usage || request.url == resetCredits || request.url == accountCheck)) ||
               (request.httpMethod == "POST" && request.url == token) else { throw PotetoError.network }
         let (bytes, response) = try await session.bytes(for: request)
         guard let response = response as? HTTPURLResponse else { throw PotetoError.network }
@@ -512,23 +541,37 @@ enum OfficialHTTP {
     }
     static func readUsage(_ auth: AuthBundle) async throws -> Usage { try await readUsage(auth, includeDetails: true) }
     static func readUsageOnly(_ auth: AuthBundle) async throws -> Usage { try await readUsage(auth, includeDetails: false) }
+    private static func accountRequest(_ url: URL, access: String, workspace: String) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
+        request.setValue(workspace, forHTTPHeaderField: "ChatGPT-Account-Id")
+        return request
+    }
+    private static func readSubscription(_ auth: AuthBundle, access: String) async throws -> Date? {
+        let owner = try NativeAccountDescriptor(auth: auth)
+        var request = accountRequest(accountCheck, access: access, workspace: owner.accountId)
+        request.timeoutInterval = 8
+        let (status, data) = try await self.request(request)
+        guard status == 200 else { throw PotetoError.network }
+        return try parseSubscriptionPeriodEnd(data, for: owner)
+    }
     private static func readUsage(_ auth: AuthBundle, includeDetails: Bool) async throws -> Usage {
         let identity = try auth.identity
         guard let access = try auth.token("access_token") else { throw PotetoError.loginRequired }
-        var req = URLRequest(url: usage); req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-        req.setValue(identity.workspace, forHTTPHeaderField: "ChatGPT-Account-Id")
+        let req = accountRequest(usage, access: access, workspace: identity.workspace)
         let (code, data, serverTime) = try await response(req)
         if code == 401 { throw PotetoError.loginRequired }; guard code == 200 else { throw PotetoError.network }
         var usage = try parseUsage(data, for: identity, serverTime: serverTime)
-        if includeDetails, let summary = usage.resetAllowance, summary.availableCount > 0, summary.credits == nil {
-            var details = URLRequest(url: resetCredits)
-            details.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-            details.setValue(identity.workspace, forHTTPHeaderField: "ChatGPT-Account-Id")
+        guard includeDetails else { return usage }
+        async let subscription: Date? = try? readSubscription(auth, access: access)
+        if let summary = usage.resetAllowance, summary.availableCount > 0, summary.credits == nil {
+            let details = accountRequest(resetCredits, access: access, workspace: identity.workspace)
             // Optional expiry details must never turn a successful quota read into a failure.
             if let (status, body) = try? await request(details), status == 200 {
                 usage.resetAllowance = (try? parseResetDetails(body, summary: summary, identity: identity)) ?? summary
             }
         }
+        usage.subscriptionExpiresAt = await subscription
         return usage
     }
     static func refresh(_ auth: AuthBundle) async throws -> AuthBundle {
@@ -1099,16 +1142,17 @@ enum NativeStateFile {
     }
 }
 
-func activateAccount(_ auth: AuthBundle, authURL: URL, isRunning: () -> Bool = nativeClientIsRunning) throws {
+func activateAccount(_ auth: AuthBundle, authURL: URL, isRunning: () -> Bool = nativeClientIsRunning,
+                     nativeRetainsProjects: Bool = false) throws {
     _ = try auth.identity
     if isRunning() { throw PotetoError.running }
     let before = try PrivateFiles.snapshot(authURL)
     let previous = try PrivateFiles.read(authURL)
     if let previous { _ = try AuthBundle(data: previous).identity }
-    let stateURL = authURL.deletingLastPathComponent().appendingPathComponent(".codex-global-state.json")
+    let stateURL = nativeRetainsProjects ? nil : authURL.deletingLastPathComponent().appendingPathComponent(".codex-global-state.json")
     var prepared = false
     var stateVersion: PrivateSnapshot?
-    if let version = try NativeStateFile.snapshot(stateURL) {
+    if let stateURL, let version = try NativeStateFile.snapshot(stateURL) {
         let data = try NativeStateFile.read(stateURL, expected: version)
         if let updated = try NativeProjectState.prepare(data, source: previous.map { AuthBundle(data: $0) }, target: auth), updated != data {
             if isRunning() { throw PotetoError.running }
@@ -1122,12 +1166,12 @@ func activateAccount(_ auth: AuthBundle, authURL: URL, isRunning: () -> Bool = n
     }
     do {
         if isRunning() { throw PotetoError.running }
-        guard try NativeStateFile.snapshot(stateURL) == stateVersion else { throw PotetoError.changed }
+        if let stateURL, try NativeStateFile.snapshot(stateURL) != stateVersion { throw PotetoError.changed }
         try PrivateFiles.write(auth.data, to: authURL, expected: before, compare: true)
     } catch { if prepared { throw PotetoError.projectPartial }; throw error }
     if isRunning() { throw PotetoError.startupRace }
     do {
-        guard try NativeStateFile.snapshot(stateURL) == stateVersion else { throw PotetoError.projectPartial }
+        if let stateURL, try NativeStateFile.snapshot(stateURL) != stateVersion { throw PotetoError.projectPartial }
     } catch { throw PotetoError.projectPartial }
     guard try PrivateFiles.read(authURL) == auth.data else { throw PotetoError.changed }
 }

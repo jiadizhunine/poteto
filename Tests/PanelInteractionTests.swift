@@ -427,14 +427,14 @@ struct PanelInteractionTests {
 
     static func subscriptionRenderingTests() throws {
         let expiry = Date(timeIntervalSince1970: 1_900_000_000)
-        func renderedRows(identityPlan: String, usagePlan: String) throws -> [(String, CGFloat)] {
+        func renderedRows(identityPlan: String, usagePlan: String, subscriptionDate: Date?) throws -> [(String, CGFloat)] {
             let state = PanelState()
             state.availableScreenSize = NSSize(width: 800, height: 600)
             let usage = Usage(plan: usagePlan, windows: [], checkedAt: expiry,
                 resetAllowance: ResetAllowance(availableCount: 1, applicableCount: 1,
                     credits: [ResetCredit(id: "fixture-reset", title: "额度重置", expiresAt: expiry)]))
             let account = AccountView(id: "fixture", email: "fixture@example.invalid", workspace: "fixture", current: true,
-                plan: identityPlan, usage: usage, error: "测试错误", activationNote: "激活提示", subscriptionExpiresAt: expiry)
+                plan: identityPlan, usage: usage, error: "测试错误", activationNote: "激活提示", subscriptionExpiresAt: subscriptionDate)
             state.snapshot = Snapshot(accounts: [account], refreshing: false, error: nil, loginRunning: false)
             state.previewAccount(account.id)
             let hosting = NSHostingView(rootView: PotetoPanel(state: state, refresh: {}, addAccount: {},
@@ -461,7 +461,7 @@ struct PanelInteractionTests {
                 row.topCandidates(1).first.map { ($0.string.replacingOccurrences(of: " ", with: ""), row.boundingBox.midY) }
             }
         }
-        let paid = try renderedRows(identityPlan: "free", usagePlan: "pro")
+        let paid = try renderedRows(identityPlan: "free", usagePlan: "pro", subscriptionDate: expiry)
         func position(_ label: String, in rows: [(String, CGFloat)]) -> CGFloat? {
             rows.first(where: { $0.0.contains(label) })?.1
         }
@@ -471,9 +471,12 @@ struct PanelInteractionTests {
         }
         try check(reset > subscription && subscription > activation && activation > error,
                   "paid subscription expiry renders after reset credits and before activation and error")
-        let free = try renderedRows(identityPlan: "pro", usagePlan: "free")
+        let free = try renderedRows(identityPlan: "pro", usagePlan: "free", subscriptionDate: expiry)
         try check(position("额度重置", in: free) != nil && position("订阅到期", in: free) == nil,
                   "current Free usage hides a stale Pro subscription expiry")
+        let unknown = try renderedRows(identityPlan: "pro", usagePlan: "pro", subscriptionDate: nil)
+        try check(position("订阅到期暂不可确定", in: unknown) != nil,
+                  "a paid tier with no verified billing date shows an unknown date")
     }
 
     static func main() async {

@@ -9,7 +9,7 @@ func rejected(_ description: String, _ action: () throws -> Void) throws {
     do { try action(); fatalError("not rejected: \(description)") } catch { checks += 1 }
 }
 func fixtureAuth(_ email: String, workspace: String = "fixture-workspace", refresh: String = "fixture-refresh", refreshed: String = "2026-10-11T12:00:00Z", subscriptionExpiry: Any? = nil, tokenExpiry: Int? = nil) throws -> AuthBundle {
-    var namespace: [String: Any] = ["chatgpt_account_id": workspace, "chatgpt_plan_type": "pro"]
+    var namespace: [String: Any] = ["chatgpt_account_id": workspace, "chatgpt_user_id": "fixture-user", "chatgpt_plan_type": "pro"]
     if let subscriptionExpiry { namespace["chatgpt_subscription_active_until"] = subscriptionExpiry }
     var claims: [String: Any] = ["email": email, "sub": "fixture-user", "https://api.openai.com/auth": namespace]
     if let tokenExpiry { claims["exp"] = tokenExpiry }
@@ -30,21 +30,12 @@ try check(a.identity.email == "a@example.invalid", "identity")
 try check(a.identity.id != b.identity.id, "identity separation")
 let expiryDate = Date(timeIntervalSince1970: 1_900_000_000)
 let dated = try fixtureAuth("a@example.invalid", subscriptionExpiry: "2030-03-17T17:46:40Z", tokenExpiry: 1_800_000_000)
-try check(dated.identity.subscriptionExpiresAt == expiryDate, "official subscription expiry is parsed")
-try check(try fixtureAuth("a@example.invalid", subscriptionExpiry: "2030-03-17T17:46:40.250Z").identity.subscriptionExpiresAt == expiryDate.addingTimeInterval(0.25),
-          "fractional ISO subscription expiry is parsed")
-try check(dated.identity.id == a.identity.id, "subscription expiry does not change account identity")
-for invalid: Any in [NSNull(), true, 1_900_000_000, "invalid", "", ["date": "2030-03-17T17:46:40Z"]] {
-    let auth = try fixtureAuth("a@example.invalid", subscriptionExpiry: invalid, tokenExpiry: 1_800_000_000)
-    try check(auth.identity.subscriptionExpiresAt == nil, "invalid subscription expiry remains unknown")
-}
-try check(try fixtureAuth("a@example.invalid", tokenExpiry: 1_800_000_000).identity.subscriptionExpiresAt == nil,
-          "token expiry is not used as subscription expiry")
-let oldIdentity = Data("{\"id\":\"fixture\",\"email\":\"fixture@example.invalid\",\"workspace\":\"fixture\",\"plan\":\"pro\"}".utf8)
-try check(try JSONDecoder().decode(Identity.self, from: oldIdentity).subscriptionExpiresAt == nil,
-          "old identity without subscription expiry still decodes")
+try check(dated.identity == a.identity, "token dates do not change the account identity")
+let oldIdentity = Data("{\"id\":\"fixture\",\"email\":\"fixture@example.invalid\",\"workspace\":\"fixture\",\"plan\":\"pro\",\"subscriptionExpiresAt\":921692800}".utf8)
+try check(try JSONDecoder().decode(Identity.self, from: oldIdentity).id == "fixture",
+          "previously serialized identities with a token date still decode")
 try check(try JSONDecoder().decode(Identity.self, from: JSONEncoder().encode(dated.identity)) == dated.identity,
-          "identity serialization retains subscription expiry")
+          "account identity survives serialization")
 try rejected("missing identity") { _ = try AuthBundle(data: Data("{}".utf8)).identity }
 var mismatch = try a.document, tokens = mismatch["tokens"] as! [String: Any]; tokens["account_id"] = "other-workspace"; mismatch["tokens"] = tokens
 try rejected("workspace mismatch") { _ = try AuthBundle(data: JSONSerialization.data(withJSONObject: mismatch)).identity }
@@ -54,12 +45,52 @@ try vault.put(a, fromNative: true); try check(vault.accounts.count == 2, "dedupl
 let rotated = try a.replacingTokens(["access_token": "fixture-new-access", "refresh_token": "fixture-new-refresh"])
 try check(rotated.identity.id == a.identity.id, "refresh identity retained")
 let datedRotation = try a.replacingTokens(["access_token": "fixture-new-access", "id_token": dated.token("id_token")!])
-try check(datedRotation.identity.id == a.identity.id && datedRotation.identity.subscriptionExpiresAt == expiryDate,
-          "token rotation keeps identity while updating subscription expiry")
+try check(datedRotation.identity == a.identity, "token date changes leave account identity alone")
 try check((rotated.document["unknown_native_field"] as? [String: Bool])?["keep"] == true, "unknown native field retained")
 try vault.put(rotated); try vault.put(a, fromNative: true)
 try check(vault.accounts[0].auth.token("refresh_token") == "fixture-new-refresh", "do not restore stale native refresh")
 try vault.validate(); try check(try JSONDecoder().decode(Vault.self, from: JSONEncoder().encode(vault)) == vault, "vault round trip")
+
+let billingOwner = try NativeAccountDescriptor(auth: dated)
+func billingFixture(_ fields: [String: Any], renews: Bool = false, active: Bool = true,
+                    plan: String = "promax", accountUser: String = "fixture-user__fixture-workspace",
+                    accessible: Bool = true) throws -> Data {
+    var entitlement = fields
+    entitlement["has_active_subscription"] = active
+    let entry: [String: Any] = [
+        "account": ["account_id": "fixture-workspace", "account_user_id": accountUser, "plan_type": plan],
+        "can_access_with_session": accessible,
+        "entitlement": entitlement,
+        "last_active_subscription": ["will_renew": renews],
+    ]
+    return try JSONSerialization.data(withJSONObject: ["accounts": ["fixture-workspace": entry]])
+}
+let nextPeriod = Date(timeIntervalSince1970: 1_900_086_400.25)
+let newPeriodFields = ["renews_at": "2030-03-18T17:46:40.250Z", "expires_at": "2030-03-18T23:46:40Z"]
+try check(try parseSubscriptionPeriodEnd(billingFixture(newPeriodFields), for: billingOwner) == nextPeriod,
+          "a canceled upgraded subscription shows the billing period, not the login claim or access grace period")
+try check(try parseSubscriptionPeriodEnd(billingFixture(newPeriodFields, renews: true), for: billingOwner) == nextPeriod,
+          "an auto-renewing subscription shows the next billing boundary")
+try check(try parseSubscriptionPeriodEnd(billingFixture(["expires_at": "2030-03-17T17:46:40Z"]), for: billingOwner) == expiryDate,
+          "a non-renewing subscription without a billing boundary uses its entitlement expiry")
+try check(try parseSubscriptionPeriodEnd(billingFixture(["cancels_at": "2030-03-17T17:46:40Z"]), for: billingOwner) == expiryDate,
+          "a non-renewing subscription can use an explicit cancellation date")
+try check(try parseSubscriptionPeriodEnd(billingFixture(["expires_at": "2030-03-17T17:46:40Z"], renews: true), for: billingOwner) == nil,
+          "the date stays unknown when an auto-renewing subscription has no billing date")
+try check(try parseSubscriptionPeriodEnd(billingFixture(["scheduled_plan_change": ["changes_at": "2030-03-17T17:46:40Z"]]), for: billingOwner) == expiryDate,
+          "a scheduled plan transition uses the date shown in billing")
+try check(try parseSubscriptionPeriodEnd(billingFixture(newPeriodFields, active: false), for: billingOwner) == nil,
+          "an inactive subscription ignores leftover dates")
+try check(try parseSubscriptionPeriodEnd(billingFixture(newPeriodFields, plan: "free"), for: billingOwner) == nil,
+          "a free account does not display a paid billing date")
+try check(try parseSubscriptionPeriodEnd(billingFixture(["is_delinquent": true, "renews_at": "2030-03-17T17:46:40Z"]), for: billingOwner) == nil,
+          "an unconfirmed payment does not display a billing date")
+try rejected("billing data for a different user") {
+    _ = try parseSubscriptionPeriodEnd(billingFixture(newPeriodFields, accountUser: "other-user__fixture-workspace"), for: billingOwner)
+}
+try rejected("billing data without account access") {
+    _ = try parseSubscriptionPeriodEnd(billingFixture(newPeriodFields, accessible: false), for: billingOwner)
+}
 
 let usage = try parseUsage(usageFixture("a@example.invalid"), for: a.identity)
 try check(usage.windows.count == 3, "all windows including review")

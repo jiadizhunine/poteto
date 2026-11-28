@@ -331,8 +331,8 @@ struct PotetoPanel: View {
                     }
                 }
             } else { Text(state.snapshot.refreshing ? "正在查询…" : "尚无额度结果") }
-            if account.subscriptionTitle != "Free", let date = account.subscriptionExpiresAt {
-                Text("订阅到期：\(deadlineText(date))")
+            if account.subscriptionTitle != "Free", account.usage != nil || account.subscriptionExpiresAt != nil {
+                Text(account.subscriptionExpiresAt.map { "订阅到期：\(deadlineText($0))" } ?? "订阅到期暂不可确定")
                     .font(.caption).foregroundStyle(Color(theme.ink).opacity(0.6)).fixedSize(horizontal: false, vertical: true)
             }
             if let note = account.activationNote { Text(note).font(.caption).foregroundStyle(Color(theme.ink).opacity(0.6)).fixedSize(horizontal: false, vertical: true) }

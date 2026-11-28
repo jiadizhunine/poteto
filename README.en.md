@@ -14,7 +14,7 @@ poteto shows usage and reset times for official Codex subscriptions and lets you
 
 ## Install
 
-Download `poteto-v1.0.7-macos-universal.dmg` or `poteto-v1.0.7-macos-universal.zip` for v1.0.7 from [Releases](https://github.com/jiadizhunine/poteto/releases). Both packages include Apple Silicon and Intel binaries. Open the DMG or extract the ZIP, drag `poteto.app` to `/Applications` or `~/Applications`, and open it.
+Download `poteto-v1.0.8-macos-universal.dmg` or `poteto-v1.0.8-macos-universal.zip` for v1.0.8 from [Releases](https://github.com/jiadizhunine/poteto/releases). Both packages include Apple Silicon and Intel binaries. Open the DMG or extract the ZIP, drag `poteto.app` to `/Applications` or `~/Applications`, and open it.
 
 If macOS blocks the first launch, try opening the app, then go to **System Settings → Privacy & Security** and select **Open Anyway**. See [Apple's app-opening instructions](https://support.apple.com/en-us/102445).
 
@@ -24,7 +24,7 @@ Manage launch at login in settings. After moving the app, enable launch at login
 
 1. Open poteto and click 🥔 in the menu bar.
 2. Select **添加账号** (Add account) and sign in on the official login page.
-3. View the plan, subscription validity date, usage, reset times, and any balance or reset credits returned by the service. Usage refreshes every 5 minutes, the subscription date updates with the login credentials, and failed reads are marked separately.
+3. View the plan, subscription date, usage, reset times, and any balance or reset credits returned by the service. poteto refreshes usage and the subscription date every 5 minutes. You can also refresh them manually.
 4. Before switching accounts, quit ChatGPT and Codex normally, then select the target account.
 
 <p align="center">
@@ -36,7 +36,7 @@ When all ordinary usage windows are full and the reset timer has not started, po
 
 ChatGPT desktop versions with a shared layout retain local projects and their chat assignments when you switch accounts. Cloud projects stay with their original account.
 
-On ChatGPT desktop versions `26.1111.21308` and `26.1111.71704`, poteto restores missing `@` reference records for existing chats when ChatGPT quits or when you switch accounts in poteto. This applies to unarchived local chats that previously supported native references. Open poteto, then quit and reopen ChatGPT. If `zstd` is installed, poteto can also read reference records from compressed logs.
+poteto restores missing `@` reference records for existing chats when ChatGPT quits or when you switch accounts in poteto. It supports desktop versions that use the v1 SQLite settings database and the JSON settings in `26.1111.21308` and `26.1111.71704`. This applies to unarchived local chats that previously supported native references. Open poteto, then quit and reopen ChatGPT. If `zstd` is installed, poteto can also read reference records from compressed logs.
 
 For older ChatGPT versions with separate account layouts, poteto adds missing local projects and thread assignments while keeping the destination's organization. Before bringing projects to an account for the first time, sign in to it once in ChatGPT, then quit ChatGPT and Codex.
 

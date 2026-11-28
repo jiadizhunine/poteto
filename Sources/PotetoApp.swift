@@ -105,7 +105,7 @@ actor Monitor {
             return AccountView(id: identity.id, email: identity.email, workspace: identity.workspace,
                                current: identity.id == currentID, plan: identity.plan,
                                usage: usages[identity.id], error: errors[identity.id], activationNote: activationNotes[identity.id],
-                               subscriptionExpiresAt: identity.subscriptionExpiresAt)
+                               subscriptionExpiresAt: usages[identity.id]?.subscriptionExpiresAt)
         }.sorted { ($0.current ? 0 : 1, $0.email) < ($1.current ? 0 : 1, $1.email) }
         return Snapshot(accounts: accounts, refreshing: refreshing, error: lastError, loginRunning: loginRunning)
     }
@@ -194,6 +194,7 @@ actor Monitor {
                             let result = await task.value; readbackTask = nil
                             guard !closing else { break }
                             if var readback = result {
+                                readback.subscriptionExpiresAt = usages[identity.id]?.subscriptionExpiresAt
                                 if let current = usages[identity.id]?.resetAllowance, let fresh = readback.resetAllowance,
                                    current.availableCount == fresh.availableCount, current.applicableCount == fresh.applicableCount,
                                    fresh.credits == nil, let credits = current.credits {
@@ -221,7 +222,10 @@ actor Monitor {
                     }
                 }
 
-            } catch { errors[identity.id] = publicError(error) }
+            } catch {
+                usages[identity.id]?.subscriptionExpiresAt = nil
+                errors[identity.id] = publicError(error)
+            }
         }
         refreshing = false
         do {
@@ -245,12 +249,13 @@ actor Monitor {
         try capture()
         guard try vault.accounts.first(where: { try $0.auth.identity.id == id })?.auth == auth else { throw PotetoError.changed }
         let support = statusURL.deletingLastPathComponent()
+        let profile = authURL.deletingLastPathComponent()
         try withProjectStateLock(in: support) {
-            try activateAccount(auth, authURL: authURL, isRunning: isNativeRunning)
+            let nativeRetainsProjects = try NativeChatReferences.hasSharedSQLiteState(profile: profile)
+            try activateAccount(auth, authURL: authURL, isRunning: isNativeRunning, nativeRetainsProjects: nativeRetainsProjects)
             if syncChatReferences() {
                 do {
-                    try NativeChatReferences.apply(profile: authURL.deletingLastPathComponent(),
-                                                   support: support, isRunning: isNativeRunning)
+                    try NativeChatReferences.apply(profile: profile, support: support, isRunning: isNativeRunning)
                 } catch { NativeChatReferences.reportSkipped() }
             }
         }
