@@ -65,6 +65,17 @@ struct ActivationTests {
         precondition(!ledger.observe(noServer, id: identity.id, now: end.addingTimeInterval(100000)))
         precondition(!ledger.observe(fixed(time.addingTimeInterval(1)), id: identity.id, now: time))
         precondition(ledger.accounts[identity.id]?.confirmed == end)
+        let earlyTime = time.addingTimeInterval(120)
+        func unstarted(_ at: Date) -> ActivationObservation {
+            ActivationObservation(slot: .secondary, duration: 600, usedPercent: 0, unstarted: true,
+                                  allUnused: true, sendAllowed: true,
+                                  absoluteReset: at.addingTimeInterval(600), serverTime: at)
+        }
+        var earlyLedger = ledger
+        precondition(!earlyLedger.observe(unstarted(time.addingTimeInterval(1)), id: identity.id, now: earlyTime),
+                     "an unstarted sample no newer than the last active sample does not rearm")
+        precondition(earlyLedger.observe(unstarted(earlyTime), id: identity.id, now: earlyTime),
+                     "a fresh full, unstarted window rearms before the old deadline")
         let after = ActivationObservation(slot: .secondary, duration: 600, usedPercent: 0, unstarted: true, allUnused: true, sendAllowed: true, absoluteReset: nil, serverTime: end)
         precondition(ledger.observe(after, id: identity.id, now: time))
         precondition(!ledger.observe(after, id: identity.id, now: time))
@@ -73,6 +84,21 @@ struct ActivationTests {
         let file = dir.appendingPathComponent("activation.json")
         try ledger.save(file)
         precondition(tryValue { try ActivationLedger.load(file).accounts[identity.id] != nil })
+        try earlyLedger.save(file)
+        earlyLedger = try ActivationLedger.load(file)
+        precondition(!earlyLedger.observe(unstarted(earlyTime.addingTimeInterval(1)), id: identity.id, now: earlyTime),
+                     "restarting and refreshing the same unstarted window does not send again")
+        for offset in [2.0, 3.0] {
+            precondition(!earlyLedger.observe(fixed(earlyTime.addingTimeInterval(offset)), id: identity.id, now: earlyTime))
+        }
+        precondition(!earlyLedger.observe(unstarted(earlyTime.addingTimeInterval(4)), id: identity.id, now: earlyTime),
+                     "two stale reads of the replaced timer cannot rearm the same window")
+        let nextEnd = earlyTime.addingTimeInterval(605)
+        for offset in [5.0, 6.0] {
+            precondition(!earlyLedger.observe(fixed(earlyTime.addingTimeInterval(offset), nextEnd), id: identity.id, now: earlyTime))
+        }
+        precondition(earlyLedger.observe(unstarted(earlyTime.addingTimeInterval(60)), id: identity.id, now: earlyTime),
+                     "a new fixed timer rearms for the next full reset")
         try PrivateFiles.write(Data("{\"version\":2,\"accounts\":{}}".utf8), to: file)
         do { _ = try ActivationLedger.load(file); fatalError("unknown version accepted") } catch { }
         let claims: [String: Any] = ["email": identity.email, "https://api.openai.com/auth": ["chatgpt_account_id": "workspace", "chatgpt_plan_type": "pro"]]

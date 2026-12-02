@@ -14,7 +14,7 @@ poteto 显示官方 Codex 订阅的额度与重置时间，支持保存多个官
 
 ## 安装
 
-在 [Releases](https://github.com/jiadizhunine/poteto/releases) 下载 v1.0.8 的 `poteto-v1.0.8-macos-universal.dmg` 或 `poteto-v1.0.8-macos-universal.zip`。两种安装包都包含 Apple Silicon 和 Intel 版本。打开 DMG 或解压 ZIP，将 `poteto.app` 拖到 `/Applications` 或 `~/Applications`，然后打开。
+在 [Releases](https://github.com/jiadizhunine/poteto/releases) 下载 v1.0.9 的 `poteto-v1.0.9-macos-universal.dmg` 或 `poteto-v1.0.9-macos-universal.zip`。两种安装包都包含 Apple Silicon 和 Intel 版本。打开 DMG 或解压 ZIP，将 `poteto.app` 拖到 `/Applications` 或 `~/Applications`，然后打开。
 
 首次打开若遇到 macOS 拦截，先尝试打开应用，再前往 **系统设置 → 隐私与安全性**，选择 **仍要打开**。详情见 [Apple 的打开应用说明](https://support.apple.com/en-us/102445)。
 
@@ -32,7 +32,7 @@ poteto 显示官方 Codex 订阅的额度与重置时间，支持保存多个官
   <a href="assets/screenshot-redacted.png"><img src="assets/screenshot-redacted.png" width="224" alt="poteto 额度详情"></a>
 </p>
 
-当所有普通额度窗口满额且重置计时尚未启动时，poteto 会用该账号的默认模型，在独立会话中发送一条短消息启动计时，每周期至多一次。测试消耗少量订阅额度。
+每次刷新时，如果所有普通额度窗口满额、重置计时尚未启动，且账号可以发送，poteto 会用该账号的默认模型在临时会话中发送一条短消息来启动计时。自然重置和提前重置均适用，每个周期最多发送一次，会消耗少量订阅额度。
 
 采用共享布局的 ChatGPT 桌面版会在换号时保留本机项目和聊天归属。云端项目归所属账号管理。
 

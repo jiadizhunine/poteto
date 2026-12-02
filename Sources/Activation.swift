@@ -8,6 +8,10 @@ struct ActivationLedger: Codable {
         let deadline: Date
         let observedAt: Date
     }
+    struct CycleReset: Codable {
+        let previousDeadline: Date
+        let observedAt: Date
+    }
     enum Outcome: String, Codable { case claimed, completed, failed }
     struct Record: Codable {
         let slot: ActivationObservation.Slot
@@ -16,6 +20,7 @@ struct ActivationLedger: Codable {
         var outcome: Outcome
         var pending: Boundary?
         var confirmed: Date?
+        var cycleReset: CycleReset? = nil
     }
     var version = 1
     var accounts: [String: Record] = [:]
@@ -41,21 +46,23 @@ struct ActivationLedger: Codable {
                                   outcome: .claimed, pending: nil, confirmed: nil)
             return true
         }
-        guard record.slot == observation.slot, record.duration == observation.duration else { return false }
-        if let end = record.confirmed, let server = observation.serverTime, server >= end, candidate {
+        guard record.slot == observation.slot, record.duration == observation.duration,
+              let server = observation.serverTime else { return false }
+        if let lastObserved = record.pending?.observedAt ?? record.cycleReset?.observedAt,
+           server <= lastObserved { return false }
+        if let end = record.confirmed, candidate {
+            let previousDeadline = max(end, record.pending?.deadline ?? end)
             accounts[id] = Record(slot: record.slot, duration: record.duration, attemptedAt: now,
-                                  outcome: .claimed, pending: nil, confirmed: nil)
+                                  outcome: .claimed, pending: nil, confirmed: nil,
+                                  cycleReset: CycleReset(previousDeadline: previousDeadline, observedAt: server))
             return true
         }
-        if record.confirmed == nil, !observation.unstarted,
-           let server = observation.serverTime, let deadline = observation.absoluteReset, deadline > server {
-            if let previous = record.pending, previous.deadline == deadline, server > previous.observedAt {
-                record.confirmed = deadline
-            } else if record.pending == nil || server > record.pending!.observedAt {
-                record.pending = Boundary(deadline: deadline, observedAt: server)
-            }
-            accounts[id] = record
-        }
+        guard !observation.unstarted, let deadline = observation.absoluteReset, deadline > server else { return false }
+        // A delayed read of the replaced timer cannot authorize another send.
+        if let reset = record.cycleReset, deadline <= reset.previousDeadline { return false }
+        if record.pending?.deadline == deadline { record.confirmed = deadline }
+        record.pending = Boundary(deadline: deadline, observedAt: server)
+        accounts[id] = record
         return false
     }
 }

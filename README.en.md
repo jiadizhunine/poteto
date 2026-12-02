@@ -14,7 +14,7 @@ poteto shows usage and reset times for official Codex subscriptions and lets you
 
 ## Install
 
-Download `poteto-v1.0.8-macos-universal.dmg` or `poteto-v1.0.8-macos-universal.zip` for v1.0.8 from [Releases](https://github.com/jiadizhunine/poteto/releases). Both packages include Apple Silicon and Intel binaries. Open the DMG or extract the ZIP, drag `poteto.app` to `/Applications` or `~/Applications`, and open it.
+Download `poteto-v1.0.9-macos-universal.dmg` or `poteto-v1.0.9-macos-universal.zip` for v1.0.9 from [Releases](https://github.com/jiadizhunine/poteto/releases). Both packages include Apple Silicon and Intel binaries. Open the DMG or extract the ZIP, drag `poteto.app` to `/Applications` or `~/Applications`, and open it.
 
 If macOS blocks the first launch, try opening the app, then go to **System Settings → Privacy & Security** and select **Open Anyway**. See [Apple's app-opening instructions](https://support.apple.com/en-us/102445).
 
@@ -32,7 +32,7 @@ Manage launch at login in settings. After moving the app, enable launch at login
   <a href="assets/screenshot-redacted.png"><img src="assets/screenshot-redacted.png" width="224" alt="poteto usage details"></a>
 </p>
 
-When all ordinary usage windows are full and the reset timer has not started, poteto sends one short message with that account's default model in a separate session to start the timer, at most once per period. The test consumes a small amount of subscription usage.
+On each refresh, if all standard usage windows are full, the reset timer has not started, and the account can send, poteto starts the timer with a short message in a temporary session using that account's default model. This applies to scheduled and early resets, uses a small amount of quota, and sends at most once per cycle.
 
 ChatGPT desktop versions with a shared layout retain local projects and their chat assignments when you switch accounts. Cloud projects stay with their original account.
 
