@@ -14,7 +14,7 @@ poteto shows usage and reset times for official Codex subscriptions and lets you
 
 ## Install
 
-Download `poteto-v1.0.10-macos-universal.dmg` or `poteto-v1.0.10-macos-universal.zip` for v1.0.10 from [Releases](https://github.com/jiadizhunine/poteto/releases). Both packages include Apple Silicon and Intel binaries. Open the DMG or extract the ZIP, drag `poteto.app` to `/Applications` or `~/Applications`, and open it.
+Download `poteto-v1.0.11-macos-universal.dmg` or `poteto-v1.0.11-macos-universal.zip` for v1.0.11 from [Releases](https://github.com/jiadizhunine/poteto/releases). Both packages include Apple Silicon and Intel binaries. Open the DMG or extract the ZIP, drag `poteto.app` to `/Applications` or `~/Applications`, and open it.
 
 If macOS blocks the first launch, try opening the app, then go to **System Settings → Privacy & Security** and select **Open Anyway**. See [Apple's app-opening instructions](https://support.apple.com/en-us/102445).
 
