@@ -317,9 +317,9 @@ struct PotetoPanel: View {
                     if let date = balance.expiresAt { Text("余额到期：\(deadlineText(date))").font(.caption).foregroundStyle(Color(theme.ink).opacity(0.6)) }
                 }
                 if let resets = usage.resetAllowance {
-                    HStack { Text("可用重置"); Spacer(); Text("\(resets.availableCount) 次").monospacedDigit() }
+                    HStack { Text("重置券剩余"); Spacer(); Text("\(resets.availableCount) 张").monospacedDigit() }
                     if let count = resets.applicableCount, count != resets.availableCount {
-                        Text("当前可用：\(count) 次").font(.caption).foregroundStyle(Color(theme.ink).opacity(0.6))
+                        Text("当前可用重置券：\(count) 张").font(.caption).foregroundStyle(Color(theme.ink).opacity(0.6))
                     }
                     if let credits = resets.credits {
                         ForEach(credits, id: \.id) { credit in

@@ -53,7 +53,7 @@ struct MonitorTests {
         let monitor = Monitor(authURL: authFile, statusURL: status, load: { store.value }, save: store.save,
                               read: { _ in await count.increment(); await gate.pause(); return use }, running: { false })
         let captured = await monitor.snapshot()
-        check(captured.accounts.allSatisfy { $0.plan == "pro" && $0.subscriptionTitle == "Pro" }, "identity plan is available before the usage request completes")
+        check(captured.accounts.allSatisfy { $0.plan == "pro" && $0.subscriptionTitle == "Pro 200" }, "identity plan is available before the usage request completes")
         let switching = Task { try await monitor.switchAccount(b.identity.id) }
         await gate.wait()
         _ = await monitor.refresh(force: true)

@@ -14,7 +14,7 @@ poteto shows usage and reset times for official Codex subscriptions and lets you
 
 ## Install
 
-Download `poteto-v1.0.9-macos-universal.dmg` or `poteto-v1.0.9-macos-universal.zip` for v1.0.9 from [Releases](https://github.com/jiadizhunine/poteto/releases). Both packages include Apple Silicon and Intel binaries. Open the DMG or extract the ZIP, drag `poteto.app` to `/Applications` or `~/Applications`, and open it.
+Download `poteto-v1.0.10-macos-universal.dmg` or `poteto-v1.0.10-macos-universal.zip` for v1.0.10 from [Releases](https://github.com/jiadizhunine/poteto/releases). Both packages include Apple Silicon and Intel binaries. Open the DMG or extract the ZIP, drag `poteto.app` to `/Applications` or `~/Applications`, and open it.
 
 If macOS blocks the first launch, try opening the app, then go to **System Settings → Privacy & Security** and select **Open Anyway**. See [Apple's app-opening instructions](https://support.apple.com/en-us/102445).
 
@@ -43,6 +43,8 @@ For older ChatGPT versions with separate account layouts, poteto adds missing lo
 For an empty sidebar in an older account layout, use `--project-status` to inspect saved sources. Quit ChatGPT and Codex before running `--restore-projects`. For the newer shared layout, inspect projects directly in ChatGPT. [See the recovery steps](.agents/skills/poteto/references/project-recovery.md)
 
 Account credentials are stored in the macOS Keychain. Account display information and usage records are saved locally.
+
+OpenAI determines device limits for paid personal accounts on Go, Plus, and Pro. Around three accounts per device is a rough estimate. OpenAI has yet to publish a fixed cap. [OpenAI device limits](https://help.openai.com/en/articles/20001559-understanding-card-and-device-limits-in-chatgpt)
 
 ## Build from source
 

@@ -20,7 +20,8 @@ struct AccountView: Codable, Sendable {
     var subscriptionExpiresAt: Date? = nil
     var subscriptionTitle: String {
         guard let value = safeLabel(usage?.plan ?? plan, max: 60) else { return "待确认" }
-        return ["free": "Free", "go": "Go", "plus": "Plus", "pro": "Pro", "team": "Team",
+        return ["free": "Free", "go": "Go", "plus": "Plus",
+                "prolite": "Pro 100", "pro": "Pro 200", "promax": "Pro 500", "team": "Team",
                 "business": "Business", "enterprise": "Enterprise", "edu": "Edu"][value.lowercased()] ?? value
     }
 }

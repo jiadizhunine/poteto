@@ -36,7 +36,8 @@ struct PanelInteractionTests {
             AccountView(id: "fixture", email: "fixture@example.invalid", workspace: "fixture", current: false,
                         plan: plan, usage: usage, error: nil)
         }
-        for (raw, title) in [("free", "Free"), ("go", "Go"), ("plus", "Plus"), ("pro", "Pro"),
+        for (raw, title) in [("free", "Free"), ("go", "Go"), ("plus", "Plus"),
+                             ("prolite", "Pro 100"), ("pro", "Pro 200"), ("promax", "Pro 500"),
                              ("team", "Team"), ("business", "Business"), ("enterprise", "Enterprise"), ("edu", "Edu"),
                              ("new-official-tier", "new-official-tier")] {
             try check(account(raw).subscriptionTitle == title, "official plan label for \(raw)")
@@ -45,7 +46,6 @@ struct PanelInteractionTests {
         try check(account("pro\n").subscriptionTitle == "待确认", "invalid plan is rejected")
         let usage = Usage(plan: "free", windows: [], checkedAt: Date())
         try check(account("pro", usage: usage).subscriptionTitle == "Free", "usage response overrides an older identity plan")
-        try check(account("pro").subscriptionTitle == "Pro", "Pro does not imply a particular price or monthly allowance")
         let old = Data("{\"id\":\"fixture\",\"email\":\"fixture@example.invalid\",\"workspace\":\"fixture\",\"current\":false}".utf8)
         try check(try JSONDecoder().decode(AccountView.self, from: old).subscriptionTitle == "待确认", "old status without plan still decodes")
         try check(try JSONDecoder().decode(AccountView.self, from: old).subscriptionExpiresAt == nil, "old status without subscription expiry still decodes")

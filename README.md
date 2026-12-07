@@ -14,7 +14,7 @@ poteto 显示官方 Codex 订阅的额度与重置时间，支持保存多个官
 
 ## 安装
 
-在 [Releases](https://github.com/jiadizhunine/poteto/releases) 下载 v1.0.9 的 `poteto-v1.0.9-macos-universal.dmg` 或 `poteto-v1.0.9-macos-universal.zip`。两种安装包都包含 Apple Silicon 和 Intel 版本。打开 DMG 或解压 ZIP，将 `poteto.app` 拖到 `/Applications` 或 `~/Applications`，然后打开。
+在 [Releases](https://github.com/jiadizhunine/poteto/releases) 下载 v1.0.10 的 `poteto-v1.0.10-macos-universal.dmg` 或 `poteto-v1.0.10-macos-universal.zip`。两种安装包都包含 Apple Silicon 和 Intel 版本。打开 DMG 或解压 ZIP，将 `poteto.app` 拖到 `/Applications` 或 `~/Applications`，然后打开。
 
 首次打开若遇到 macOS 拦截，先尝试打开应用，再前往 **系统设置 → 隐私与安全性**，选择 **仍要打开**。详情见 [Apple 的打开应用说明](https://support.apple.com/en-us/102445)。
 
@@ -43,6 +43,8 @@ poteto 会在 ChatGPT 退出后或通过 poteto 切号时，补齐旧聊天缺�
 旧版账号分区布局中侧栏为空时，可以用 `--project-status` 查看已保存的来源。完全退出 ChatGPT 和 Codex 后运行 `--restore-projects`。新版共享布局直接在 ChatGPT 中检查项目。[查看恢复步骤](.agents/skills/poteto/references/project-recovery.md)
 
 账号凭据保存在 macOS 钥匙串中，账号显示信息和额度记录保存在本机。
+
+Go、Plus 和 Pro 等个人付费账号的设备限制由 OpenAI 判定。单台设备约 3 个账号是参考估计，OpenAI 尚未公布固定上限。[OpenAI 设备限制说明](https://help.openai.com/en/articles/20001559-understanding-card-and-device-limits-in-chatgpt)
 
 ## 从源码构建
 
