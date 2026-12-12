@@ -46,13 +46,19 @@ struct PanelMotionSmoke {
         return frames
     }
 
-    static func verify(_ frames: [NSRect], from start: NSRect, to end: NSRect, name: String) throws {
+    static func verify(_ frames: [NSRect], from start: NSRect, to end: NSRect, name: String,
+                       availableGrowth: CGFloat? = nil) throws {
         let low = min(start.height, end.height), high = max(start.height, end.height)
         let heights = Set(frames.map { Int(($0.height * 10).rounded()) })
         let intermediates = frames.filter { $0.height > low + 1 && $0.height < high - 1 }
         print("poteto: \(name) native window \(Int(start.height))→\(Int(end.height)) pt; " +
               "\(heights.count) distinct heights, \(intermediates.count) intermediate frames")
-        try check(high - low > 40, "\(name) did not change the detail region height")
+        if let growth = availableGrowth {
+            try check(growth > 1 && abs((end.height - start.height) - growth) <= 2,
+                      "\(name) should fill the available \(growth) pt without overflowing the display")
+        } else {
+            try check(high - low > 40, "\(name) did not change the detail region height")
+        }
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             try check(heights.count <= 2, "\(name) ignored reduced motion")
         } else {
@@ -170,10 +176,12 @@ struct PanelMotionSmoke {
                 try await Task.sleep(nanoseconds: 350_000_000)
                 hosting.animatesSizeChanges = true
                 let smallCollapsed = window.frame
+                let freeHeight = state.bounds.listHeight - (try scrollView(window)).contentView.bounds.height
                 state.hoverAccount("fixture-1", inside: true, reduceMotion: reduceMotion)
                 let smallOpening = try await sample(window, seconds: 1.0, scrolling: nil)
                 let smallExpanded = window.frame
-                try verify(smallOpening, from: smallCollapsed, to: smallExpanded, name: "small-screen expand")
+                try verify(smallOpening, from: smallCollapsed, to: smallExpanded, name: "small-screen expand",
+                           availableGrowth: freeHeight)
                 try check(try scrollView(window).hasVerticalScroller && popover.contentSize.height <= state.bounds.maximumHeight + 1,
                           "small screen failed to show its needed indicator or exceeded the screen cap")
                 try await verifyWheel(window)

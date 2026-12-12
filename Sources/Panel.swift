@@ -1,7 +1,8 @@
 import AppKit
 import SwiftUI
+import QuartzCore
 
-struct DesktopTheme {
+struct DesktopTheme: Equatable {
     let surface: NSColor
     let ink: NSColor
     let accent: NSColor
@@ -45,9 +46,22 @@ struct DesktopTheme {
         return DesktopTheme(surface: surface, ink: ink, accent: accent, uiFont: quoted("ui", line))
     }
     static func load() -> DesktopTheme {
-        guard let data = try? PrivateFiles.read(nativeHome.appendingPathComponent("config.toml")),
-              let text = String(data: data, encoding: .utf8) else { return fallback() }
-        return parse(text, systemDark: NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua) ?? fallback()
+        var cache = Cache()
+        return cache.load()
+    }
+
+    struct Cache {
+        private var parsed: (stamp: PrivateSnapshot, dark: Bool, theme: DesktopTheme)?
+        mutating func load(from file: URL = nativeHome.appendingPathComponent("config.toml")) -> DesktopTheme {
+            guard let stamp = try? PrivateFiles.snapshot(file, limit: 1_048_576) else { return .fallback() }
+            let dark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            if let parsed, parsed.stamp == stamp, parsed.dark == dark { return parsed.theme }
+            guard let data = try? PrivateFiles.read(file, limit: 1_048_576),
+                  let text = String(data: data, encoding: .utf8),
+                  let theme = DesktopTheme.parse(text, systemDark: dark) else { return .fallback() }
+            parsed = (stamp, dark, theme)
+            return theme
+        }
     }
 }
 
@@ -61,12 +75,27 @@ struct PanelBounds: Equatable {
                            listHeight: max(0, min(360, maximum - 218 - (settings ? 44 : 0) - (error ? 44 : 0))))
     }
 }
-func deadlineText(_ date: Date, now: Date = Date()) -> String {
+private let panelDateFormatter: DateFormatter = {
     let formatter = DateFormatter(); formatter.locale = Locale(identifier: "zh_CN")
+    formatter.timeZone = .autoupdatingCurrent
     formatter.dateFormat = "yyyy/MM/dd HH:mm"
+    return formatter
+}()
+func deadlineText(_ date: Date, now: Date = Date()) -> String {
     let minutes = max(0, Int(ceil(date.timeIntervalSince(now) / 60)))
     let remaining = minutes == 0 ? "已到时间" : minutes >= 1440 ? "\(minutes / 1440)天\(minutes % 1440 / 60)小时后" : minutes >= 60 ? "\(minutes / 60)小时\(minutes % 60)分钟后" : "\(minutes)分钟后"
-    return "\(formatter.string(from: date))（\(remaining)）"
+    return "\(panelDateFormatter.string(from: date))（\(remaining)）"
+}
+
+private final class PanelViewport: ObservableObject {
+    @Published var height: CGFloat?
+}
+
+private struct ViewportFrame: ViewModifier {
+    @ObservedObject var viewport: PanelViewport
+    func body(content: Content) -> some View {
+        content.frame(height: viewport.height, alignment: .topLeading)
+    }
 }
 
 @MainActor
@@ -77,16 +106,18 @@ final class PanelState: ObservableObject {
     @Published var busy = false
     @Published var startup = LoginStart.enabled
     @Published var startupChanging = false
+    @Published var manualRefresh = false
     @Published var settings = false
     @Published private(set) var detailAccountID: String?
     private var pinnedAccountID: String?
     private var hoveredAccountID: String?
     private var hoveringDetails = false
     private var previewChange: Task<Void, Never>?
-    static let hoverDelay = 0.24
+    static let hoverDelay = 0.15
+    static let previewSwitchDelay = 0.075
     static let dismissDelay = 0.18
-    static let transitionDuration = 0.24
-    @Published fileprivate var viewportHeight: CGFloat?
+    static let transitionDuration = 0.18
+    fileprivate let viewport = PanelViewport()
     @Published var availableScreenSize = NSSize(width: 1440, height: 900)
     var bounds: PanelBounds {
         PanelBounds.fitting(width: availableScreenSize.width, height: availableScreenSize.height,
@@ -106,7 +137,8 @@ final class PanelState: ObservableObject {
             let target = id.flatMap { candidate in
                 self.snapshot.accounts.contains(where: { $0.id == candidate }) ? candidate : nil
             }
-            withAnimation(reduceMotion ? nil : .smooth(duration: Self.transitionDuration)) {
+            let duration = self.detailAccountID != nil && target != nil ? 0.13 : Self.transitionDuration
+            withAnimation(reduceMotion ? nil : .smooth(duration: duration)) {
                 self.detailAccountID = target
             }
             self.previewChange = nil
@@ -115,7 +147,7 @@ final class PanelState: ObservableObject {
     func hoverAccount(_ id: String, inside: Bool, reduceMotion: Bool = false) {
         if inside {
             hoveredAccountID = id; hoveringDetails = false
-            schedulePreview(id, delay: Self.hoverDelay, reduceMotion: reduceMotion)
+            schedulePreview(id, delay: detailAccountID == nil ? Self.hoverDelay : Self.previewSwitchDelay, reduceMotion: reduceMotion)
         } else if hoveredAccountID == id {
             hoveredAccountID = nil
             if !hoveringDetails { schedulePreview(pinnedAccountID, delay: Self.dismissDelay, reduceMotion: reduceMotion) }
@@ -145,15 +177,20 @@ final class PanelState: ObservableObject {
 final class PanelHostingController: NSViewController {
     var animatesSizeChanges = false
     weak var popover: NSPopover?
-    private var requestedSize: NSSize?
-    private var sizeChange: Task<Void, Never>?
+    private struct Resize {
+        let start: NSSize
+        let target: NSSize
+        let began: CFTimeInterval
+    }
+    private var resizePath: Resize?
+    private var sizeChange: CADisplayLink?
     private var savedPopoverAnimation: Bool?
     private let panelState: PanelState
 
     init(rootView: PotetoPanel) {
         panelState = rootView.state
         super.init(nibName: nil, bundle: nil)
-        panelState.viewportHeight = 240
+        panelState.viewport.height = 240
         var panel = rootView
         panel.reportSize = { [weak self] size in self?.resize(to: size) }
         let hosting = NSHostingView(rootView: panel)
@@ -167,43 +204,47 @@ final class PanelHostingController: NSViewController {
     required init?(coder: NSCoder) { return nil }
     private func resize(to size: NSSize) {
         guard size.width.isFinite && size.height.isFinite && size.width > 0 && size.height > 0 else { return }
-        if let requestedSize, abs(size.height - requestedSize.height) < 0.5 && abs(size.width - requestedSize.width) < 0.5 { return }
-        sizeChange?.cancel(); sizeChange = nil; requestedSize = nil
-        restorePopoverAnimation()
+        if let target = resizePath?.target, abs(size.height - target.height) < 0.5 && abs(size.width - target.width) < 0.5 { return }
         let start = popover?.contentSize ?? preferredContentSize
         guard animatesSizeChanges, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-              abs(size.height - start.height) > 1 else { applySize(size); return }
-        requestedSize = size
+              abs(size.height - start.height) > 1 else { endResize(); applySize(size); return }
+        resizePath = Resize(start: start, target: size, began: CACurrentMediaTime())
+        guard sizeChange == nil else { return }
         savedPopoverAnimation = popover?.animates
         popover?.animates = false
-        let began = ProcessInfo.processInfo.systemUptime
-        sizeChange = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                let progress = min(1, (ProcessInfo.processInfo.systemUptime - began) / PanelState.transitionDuration)
-                let eased = progress * progress * (3 - 2 * progress)
-                self.applySize(NSSize(width: size.width, height: start.height + (size.height - start.height) * eased))
-                if progress >= 1 { self.requestedSize = nil; self.sizeChange = nil; self.restorePopoverAnimation(); return }
-                do { try await Task.sleep(nanoseconds: 8_333_333) }
-                catch { return }
-            }
+        let link = view.displayLink(target: self, selector: #selector(stepResize(_:)))
+        sizeChange = link
+        link.add(to: .main, forMode: .common)
+    }
+    @objc private func stepResize(_ link: CADisplayLink) {
+        guard link === sizeChange, let path = resizePath else { return }
+        let t = max(0, (link.targetTimestamp - path.began) / PanelState.transitionDuration)
+        guard t < 1, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            applySize(path.target)
+            endResize()
+            return
         }
+        let eased = 1 - (1 - t) * (1 - t) * (1 - t)
+        let height = path.start.height + (path.target.height - path.start.height) * eased
+        applySize(NSSize(width: path.target.width, height: height))
     }
     private func applySize(_ size: NSSize) {
-        panelState.viewportHeight = size.height
-        preferredContentSize = size; popover?.contentSize = size
+        if panelState.viewport.height != size.height { panelState.viewport.height = size.height }
+        if preferredContentSize != size { preferredContentSize = size }
+        if popover?.contentSize != size { popover?.contentSize = size }
     }
-    private func restorePopoverAnimation() {
+    private func endResize() {
+        sizeChange?.invalidate(); sizeChange = nil; resizePath = nil
         if let savedPopoverAnimation { popover?.animates = savedPopoverAnimation }
         savedPopoverAnimation = nil
     }
     func stopSizeAnimation() {
-        animatesSizeChanges = false; sizeChange?.cancel(); sizeChange = nil; requestedSize = nil
-        restorePopoverAnimation()
+        animatesSizeChanges = false
+        endResize()
     }
     func prepareForShow() {
         stopSizeAnimation()
-        panelState.viewportHeight = nil
+        panelState.viewport.height = nil
         view.frame.size.width = panelState.bounds.width
         let hosting = view as! NSHostingView<PotetoPanel>
         hosting.sizingOptions = [.intrinsicContentSize]
@@ -215,12 +256,12 @@ final class PanelHostingController: NSViewController {
         view.frame.size = size
         view.layoutSubtreeIfNeeded()
     }
-    deinit { sizeChange?.cancel() }
+    deinit { sizeChange?.invalidate() }
 }
 
 #if POTETO_TEST
 extension PanelState {
-    var presentationViewportHeight: CGFloat? { viewportHeight }
+    var presentationViewportHeight: CGFloat? { viewport.height }
 }
 extension PanelHostingController {
     var presentationHasSizeAnimation: Bool { sizeChange != nil }
@@ -265,6 +306,8 @@ struct PotetoPanel: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private typealias ContentHeightState = SwiftUI.State<CGFloat>
     @ContentHeightState private var accountContentHeight: CGFloat = 0
+    private typealias RotationState = SwiftUI.State<Double>
+    @RotationState private var refreshAngle = 0
     let refresh: () -> Void
     let addAccount: () -> Void
     let switchAccount: (String) -> Void
@@ -282,10 +325,10 @@ struct PotetoPanel: View {
         if minutes >= 60 && minutes.truncatingRemainder(dividingBy: 60) == 0 { return "\(Int(minutes / 60))小时" }
         return "\(Int(minutes.rounded()))分钟"
     }
-    private func action(_ title: String, _ icon: String, disabled: Bool = false, run: @escaping () -> Void) -> some View {
+    private func action(_ title: String, _ icon: String, disabled: Bool = false, rotation: Double = 0, run: @escaping () -> Void) -> some View {
         Button(action: run) {
             HStack(spacing: 8) {
-                Image(systemName: icon).frame(width: 18, height: 18)
+                Image(systemName: icon).frame(width: 18, height: 18).rotationEffect(.degrees(rotation))
                 Text(title)
                 Spacer(minLength: 0)
             }.frame(maxWidth: .infinity, alignment: .leading)
@@ -298,15 +341,22 @@ struct PotetoPanel: View {
     private func accountDetails(_ account: AccountView) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             if let usage = account.usage {
+                if account.isStale() {
+                    Text("上次更新 \(panelDateFormatter.string(from: usage.checkedAt)) · 非实时")
+                        .font(.caption).foregroundStyle(Color(theme.accent))
+                }
                 ForEach(Array(usage.windows.enumerated()), id: \.offset) { _, window in
                     HStack {
                         Text("\(window.label) · \(period(window.durationMinutes))")
                         Spacer(); Text("剩余 \(Int(window.remaining.rounded()))%").monospacedDigit()
+                            .contentTransition(reduceMotion ? .identity : .numericText(value: window.remaining))
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: window.remaining)
                     }
                     GeometryReader { geometry in
                         ZStack(alignment: .leading) {
                             Capsule().fill(Color(theme.ink).opacity(0.08))
                             Capsule().fill(Color(theme.accent)).frame(width: geometry.size.width * window.remaining / 100)
+                                .animation(reduceMotion ? nil : .smooth(duration: PanelState.transitionDuration), value: window.remaining)
                         }
                     }.frame(height: 4)
                     if let date = window.reset { Text("重置：\(deadlineText(date))").font(.caption).foregroundStyle(Color(theme.ink).opacity(0.6)).fixedSize(horizontal: false, vertical: true) }
@@ -357,7 +407,14 @@ struct PotetoPanel: View {
                                 Text(account.subscriptionTitle).font(.caption).fixedSize()
                                     .foregroundStyle(Color(theme.ink).opacity(0.65))
                                     .help("官方套餐：\(account.subscriptionTitle)")
-                                if let left = account.usage?.ordinaryRemaining { Text(account.error == nil ? "\(Int(left.rounded()))%" : "!").foregroundStyle(Color(theme.accent)).monospacedDigit() }
+                                if let left = account.usage?.ordinaryRemaining {
+                                    Text("\(account.isStale() ? "上次 " : "")\(Int(left.rounded()))%")
+                                        .foregroundStyle(Color(theme.accent)).monospacedDigit().fixedSize()
+                                        .contentTransition(reduceMotion ? .identity : .numericText(value: left))
+                                        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: left)
+                                } else if account.error != nil {
+                                    Text("!").foregroundStyle(Color(theme.accent))
+                                }
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(MenuButtonStyle(theme: theme, selected: state.detailAccountID == account.id))
@@ -385,8 +442,12 @@ struct PotetoPanel: View {
             .scrollIndicators(accountContentHeight > state.bounds.listHeight + 1 ? .visible : .never)
             .onHover { if !$0 { state.leaveAccountArea(reduceMotion: reduceMotion) } }
             Rectangle().fill(Color(theme.ink).opacity(0.12)).frame(height: 1)
-            action(state.snapshot.refreshing ? "刷新中…" : "刷新", "arrow.clockwise",
-                   disabled: state.snapshot.refreshing || state.busy || state.snapshot.loginRunning, run: refresh)
+            action(state.manualRefresh ? "刷新中…" : "刷新", "arrow.clockwise",
+                   disabled: state.snapshot.refreshing || state.busy || state.snapshot.loginRunning,
+                   rotation: refreshAngle) {
+                if !reduceMotion { withAnimation(.easeInOut(duration: 0.6)) { refreshAngle += 360 } }
+                refresh()
+            }
             action(state.snapshot.loginRunning ? "取消登录" : "添加账号…", "person.badge.plus", disabled: state.snapshot.refreshing || state.busy, run: addAccount)
             // The mounted hidden row must not add another outer menu gap.
             VStack(alignment: .leading, spacing: 0) {
@@ -422,7 +483,7 @@ struct PotetoPanel: View {
                 .onChange(of: geometry.size) { _, size in reportSize(size) }
         })
         .frame(maxWidth: .infinity)
-        .frame(height: state.viewportHeight, alignment: .topLeading)
+        .modifier(ViewportFrame(viewport: state.viewport))
         .background(Color(theme.surface))
     }
 }

@@ -104,8 +104,9 @@ struct PanelInteractionTests {
     }
 
     static func hoverTimingTests() async throws {
-        try check(PanelState.hoverDelay == 0.24 && PanelState.dismissDelay == 0.18,
-                  "account hover and dismissal retain their original delays")
+        try check(PanelState.hoverDelay == 0.15 && PanelState.previewSwitchDelay == 0.075 &&
+                  PanelState.transitionDuration == 0.18 && PanelState.dismissDelay == 0.18,
+                  "first hover, direct preview, expand and dismissal use the light timing")
         let state = PanelState()
         state.snapshot = fixtureSnapshot()
         state.hoverAccount("fixture-0", inside: true)
@@ -134,7 +135,7 @@ struct PanelInteractionTests {
         try await pause(0.06)
         state.hoverAccount("fixture-1", inside: true)
         state.hoverAccount("fixture-0", inside: false)
-        try await pause(0.13)
+        try await pause(0.05)
         try check(state.detailAccountID == nil, "rapid movement does not display the abandoned account")
         try await pause(0.19)
         try check(state.detailAccountID == "fixture-1", "a stale hover-exit event cannot cancel the new row's dwell")

@@ -2,13 +2,14 @@ import AppKit
 import SwiftUI
 import Foundation
 import Darwin
+import Network
 
 let supportURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/poteto", isDirectory: true)
 let nativeHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
 let nativeAuthURL = nativeHome.appendingPathComponent("auth.json")
 let launchLabel = "io.poteto.menubar"
 
-struct AccountView: Codable, Sendable {
+struct AccountView: Codable, Sendable, Equatable {
     let id: String
     let email: String
     let workspace: String
@@ -18,14 +19,19 @@ struct AccountView: Codable, Sendable {
     let error: String?
     var activationNote: String? = nil
     var subscriptionExpiresAt: Date? = nil
+    private static let planNames = ["free": "Free", "go": "Go", "plus": "Plus",
+        "prolite": "Pro 100", "pro": "Pro 200", "promax": "Pro 500", "team": "Team",
+        "business": "Business", "enterprise": "Enterprise", "edu": "Edu"]
     var subscriptionTitle: String {
         guard let value = safeLabel(usage?.plan ?? plan, max: 60) else { return "待确认" }
-        return ["free": "Free", "go": "Go", "plus": "Plus",
-                "prolite": "Pro 100", "pro": "Pro 200", "promax": "Pro 500", "team": "Team",
-                "business": "Business", "enterprise": "Enterprise", "edu": "Edu"][value.lowercased()] ?? value
+        return Self.planNames[value.lowercased()] ?? value
+    }
+    func isStale(at now: Date = Date()) -> Bool {
+        guard let usage else { return false }
+        return error != nil || now.timeIntervalSince(usage.checkedAt) >= 600
     }
 }
-struct Snapshot: Codable, Sendable {
+struct Snapshot: Codable, Sendable, Equatable {
     let accounts: [AccountView]
     let refreshing: Bool
     let error: String?
@@ -33,6 +39,20 @@ struct Snapshot: Codable, Sendable {
 }
 
 actor Monitor {
+    private struct Profile: Sendable {
+        let identity: Identity
+        let auth: AuthBundle
+        let captured: Bool
+        var id: String { identity.id }
+        init?(_ saved: SavedAccount) {
+            guard let identity = try? saved.auth.identity else { return nil }
+            self.identity = identity
+            auth = saved.auth
+            captured = saved.capturedRefresh == (try? saved.auth.token("refresh_token"))
+        }
+    }
+    typealias Progress = @Sendable (Snapshot) async -> Void
+    typealias Details = (AuthBundle, Usage) async -> Usage
     private let authURL: URL
     private let statusURL: URL
     private let activationURL: URL
@@ -43,11 +63,15 @@ actor Monitor {
     private let loadVault: () throws -> Vault
     private let saveVault: (Vault) throws -> Void
     private let readUsage: (AuthBundle) async throws -> Usage
+    private let readDetails: Details?
     private let readbackUsage: (AuthBundle) async throws -> Usage
     private let renewAuth: (AuthBundle) async throws -> AuthBundle
     private let isNativeRunning: () -> Bool
     private let syncChatReferences: () -> Bool
-    private var vault = Vault()
+    private var profiles: [Profile] = []
+    private var vault = Vault() {
+        didSet { profiles = vault.accounts.compactMap(Profile.init) }
+    }
     private var loaded = false
     private var usages: [String: Usage] = [:]
     private var errors: [String: String] = [:]
@@ -65,6 +89,7 @@ actor Monitor {
          load: @escaping () throws -> Vault = { try CredentialStore.load() },
          save: @escaping (Vault) throws -> Void = CredentialStore.save,
          read: ((AuthBundle) async throws -> Usage)? = nil,
+         details: Details? = nil,
          readback: ((AuthBundle) async throws -> Usage)? = nil,
          renew: @escaping (AuthBundle) async throws -> AuthBundle = OfficialHTTP.refresh,
          running: @escaping () -> Bool = nativeClientIsRunning,
@@ -76,7 +101,8 @@ actor Monitor {
         self.authURL = authURL; self.statusURL = statusURL
         self.activationURL = activationURL ?? statusURL.deletingLastPathComponent().appendingPathComponent("activation.json")
         self.runActivation = activate; loadVault = load; saveVault = save
-        readUsage = read ?? OfficialHTTP.readUsage
+        readUsage = read ?? OfficialHTTP.readUsageOnly
+        readDetails = details ?? (read == nil ? OfficialHTTP.readDetails : nil)
         readbackUsage = readback ?? read ?? OfficialHTTP.readUsageOnly
         renewAuth = renew; isNativeRunning = running
         self.syncChatReferences = syncChatReferences
@@ -90,6 +116,10 @@ actor Monitor {
         try flush()
         currentID = nil
         if let data = try PrivateFiles.read(authURL) {
+            if let profile = profiles.first(where: { $0.captured && $0.auth.data == data }) {
+                currentID = profile.id
+                return
+            }
             let auth = AuthBundle(data: data)
             // API-key/native logout documents are not imported as official accounts.
             if let identity = try? auth.identity {
@@ -101,8 +131,8 @@ actor Monitor {
         }
     }
     private func view() -> Snapshot {
-        let accounts = vault.accounts.compactMap { saved -> AccountView? in
-            guard let identity = try? saved.auth.identity else { return nil }
+        let accounts = profiles.map { profile -> AccountView in
+            let identity = profile.identity
             return AccountView(id: identity.id, email: identity.email, workspace: identity.workspace,
                                current: identity.id == currentID, plan: identity.plan,
                                usage: usages[identity.id], error: errors[identity.id], activationNote: activationNotes[identity.id],
@@ -119,25 +149,207 @@ actor Monitor {
         guard let data = try PrivateFiles.read(authURL) else { return nil }
         return try? AuthBundle(data: data).identity.id
     }
-    private func usable(_ initial: AuthBundle, mayRefresh: Bool) async throws -> (AuthBundle, Usage) {
+    private func renewed(_ initial: AuthBundle, mayRefresh: Bool) async throws -> AuthBundle {
         try flush()
-        do { return (initial, try await readUsage(initial)) }
+        let id = try initial.identity.id
+        // Never compete with the native auth owner for the current refresh token.
+        guard mayRefresh, try currentFileID() != id else { throw PotetoError.loginRequired }
+        let renewed = try await renewAuth(initial)
+        guard try renewed.identity.id == id else { throw PotetoError.wrongIdentity }
+        try vault.put(renewed); dirty = true; try flush()
+        guard try currentFileID() != id else { throw PotetoError.changed }
+        return renewed
+    }
+    private func usable(_ initial: AuthBundle, mayRefresh: Bool) async throws -> (AuthBundle, Usage) {
+        var auth = initial
+        let quota: Usage
+        do { quota = try await readUsage(auth) }
         catch PotetoError.loginRequired {
-            let id = try initial.identity.id
-            // Never compete with the native auth owner for the current refresh token.
-            guard mayRefresh, try currentFileID() != id else { throw PotetoError.loginRequired }
-            let renewed = try await renewAuth(initial)
-            try vault.put(renewed); dirty = true; try flush()
-            guard try currentFileID() != id else { throw PotetoError.changed }
-            return (renewed, try await readUsage(renewed))
+            auth = try await renewed(initial, mayRefresh: mayRefresh)
+            quota = try await readUsage(auth)
         }
+        return (auth, await readDetails?(auth, quota) ?? quota)
     }
     private func hasDisplayedReset(_ usage: Usage, record: ActivationLedger.Record?) -> Bool {
         guard let record, let observation = usage.activation, observation.slot == record.slot,
               observation.duration == record.duration, let reset = observation.absoluteReset else { return false }
         return usage.windows.contains { $0.ordinary && $0.durationMinutes * 60 == record.duration && $0.reset == reset }
     }
-    func refresh(force: Bool = false, progress: (@Sendable (Snapshot) async -> Void)? = nil) async -> Snapshot {
+    // Keep verified, still-compatible details stable during a quota-only update.
+    // A completed detail request always replaces them, including an absent date.
+    private func quotaPreview(_ quota: Usage, id: String, readback: Bool = false) -> Usage {
+        guard let previous = usages[id], errors[id] == nil,
+              readback || (previous.plan == quota.plan && quota.checkedAt.timeIntervalSince(previous.checkedAt) < 600)
+        else { return quota }
+        var result = quota
+        let now = quota.activation?.serverTime ?? quota.checkedAt
+        if let end = previous.subscriptionExpiresAt, readback || end > now, result.subscriptionExpiresAt == nil {
+            result.subscriptionExpiresAt = end
+        }
+        if let current = previous.resetAllowance, let fresh = result.resetAllowance,
+           current.availableCount == fresh.availableCount, current.applicableCount == fresh.applicableCount,
+           fresh.credits == nil, let credits = current.credits {
+            let kept = credits.filter { ($0.expiresAt ?? .distantFuture) > now }
+            result.resetAllowance = ResetAllowance(availableCount: fresh.availableCount,
+                applicableCount: fresh.applicableCount, credits: kept)
+        }
+        return result
+    }
+    private func publish(_ usage: Usage, id: String, progress: Progress?) async {
+        guard !closing, usages[id] != usage || errors[id] != nil else { return }
+        usages[id] = usage; errors[id] = nil
+        await progress?(view())
+    }
+    private func failure(_ error: Error, id: String) {
+        usages[id]?.subscriptionExpiresAt = nil
+        errors[id] = publicError(error)
+    }
+
+    private enum ReadJob: Sendable {
+        case quota(Profile)
+        case details(Profile, Usage)
+    }
+    private enum Reply: Sendable {
+        case quota(Profile, Usage)
+        case details(Profile, Usage)
+        case failed(Profile, Error)
+    }
+    private func query(_ job: ReadJob) async -> Reply {
+        switch job {
+        case .quota(let profile):
+            do { return .quota(profile, try await readUsage(profile.auth)) }
+            catch { return .failed(profile, error) }
+        case .details(let profile, let quota):
+            return .details(profile, await readDetails?(profile.auth, quota) ?? quota)
+        }
+    }
+    // Only independent reads run together. Queue quota before optional billing
+    // details so that a slow subscription request cannot hold up every account.
+    private func readAccounts(_ ordered: [Profile], progress: Progress?) async -> [String: AuthBundle] {
+        var fresh: [String: AuthBundle] = [:]
+        var renewals: [Profile] = []
+        await withTaskGroup(of: Reply.self) { group in
+            var jobs = ordered.map(ReadJob.quota)
+            var next = 0, outstanding = 0
+            while !closing {
+                while outstanding < 2 && next < jobs.count {
+                    let job = jobs[next]; next += 1; outstanding += 1
+                    group.addTask { await self.query(job) }
+                }
+                guard let reply = await group.next(), !closing else { break }
+                outstanding -= 1
+                switch reply {
+                case .quota(let profile, let quota):
+                    fresh[profile.id] = profile.auth
+                    if readDetails != nil { jobs.append(.details(profile, quota)) }
+                    let initial = readDetails == nil ? quota : quotaPreview(quota, id: profile.id)
+                    await publish(initial, id: profile.id, progress: progress)
+                case .details(let profile, let usage):
+                    await publish(usage, id: profile.id, progress: progress)
+                case .failed(let profile, PotetoError.loginRequired) where profile.id != currentID:
+                    renewals.append(profile)
+                case .failed(let profile, let error):
+                    failure(error, id: profile.id)
+                    await progress?(view())
+                }
+            }
+            if closing { group.cancelAll() }
+        }
+        // A renewed credential must be durably saved before it is used.
+        for profile in renewals {
+            guard !closing else { break }
+            do {
+                let auth = try await renewed(profile.auth, mayRefresh: profile.id != currentID)
+                guard !closing else { break }
+                let quota = try await readUsage(auth)
+                guard !closing else { break }
+                fresh[profile.id] = auth
+                if let readDetails {
+                    await publish(quotaPreview(quota, id: profile.id), id: profile.id, progress: progress)
+                    guard !closing else { break }
+                    await publish(await readDetails(auth, quota), id: profile.id, progress: progress)
+                } else { await publish(quota, id: profile.id, progress: progress) }
+            } catch { failure(error, id: profile.id) }
+        }
+        return fresh
+    }
+
+    private func activate(id: String, auth: AuthBundle, ledger: inout ActivationLedger,
+                          progress: Progress?) async {
+        activationNotes[id] = "正在激活首次额度。"
+        await progress?(view())
+        guard !closing else { return }
+        let cancellation = ActivationCancellation(); activationCancellation = cancellation
+        let run = runActivation
+        let task = Task { await run(auth, cancellation) }; activationTask = task
+        let succeeded = await task.value
+        activationTask = nil; activationCancellation = nil
+        activationNotes[id] = succeeded ? "等待官方额度重置时间。" : "首次额度激活未完成，本周期不会自动重试。"
+        ledger.accounts[id]?.outcome = succeeded ? .completed : .failed
+        try? ledger.save(activationURL)
+        if !closing { await progress?(view()) }
+        for index in 0..<2 {
+            guard !closing else { break }
+            let read = readbackUsage
+            let task = Task<Usage?, Never> {
+                if index == 1 { try? await Task.sleep(for: .seconds(2)) }
+                guard !Task.isCancelled else { return nil }
+                return try? await read(auth)
+            }
+            readbackTask = task
+            let result = await task.value; readbackTask = nil
+            guard !closing, let result else { continue }
+            let readback = quotaPreview(result, id: id, readback: true)
+            usages[id] = readback
+            if let observed = readback.activation {
+                let old = ledger.accounts[id]
+                _ = ledger.observe(observed, id: id, now: Date())
+                if ledger.accounts[id] != old { try? ledger.save(activationURL) }
+                if hasDisplayedReset(readback, record: ledger.accounts[id]) { activationNotes[id] = nil }
+            }
+            await progress?(view())
+        }
+    }
+    private func observeActivations(_ ordered: [Profile], fresh: [String: AuthBundle], progress: Progress?) async {
+        guard !closing, fresh.keys.contains(where: { usages[$0]?.activation != nil }) else { return }
+        var ledger: ActivationLedger
+        do { ledger = try ActivationLedger.load(activationURL) }
+        catch {
+            for id in fresh.keys {
+                if let observation = usages[id]?.activation, observation.unstarted && observation.allUnused && observation.sendAllowed {
+                    activationNotes[id] = "首次额度激活暂不可用。"
+                }
+            }
+            return
+        }
+        var changed = false
+        for profile in ordered {
+            guard !closing else { break }
+            let id = profile.id
+            guard let auth = fresh[id], let usage = usages[id], let observation = usage.activation else { continue }
+            let old = ledger.accounts[id]
+            let claim = ledger.observe(observation, id: id, now: Date())
+            if ledger.accounts[id] != old { changed = true }
+            if activationNotes[id] != nil && hasDisplayedReset(usage, record: ledger.accounts[id]) {
+                activationNotes[id] = nil
+                await progress?(view())
+            }
+            guard claim && !closing else { continue }
+            // A claim is the one checkpoint that cannot wait for the end of a refresh.
+            do {
+                try PrivateFiles.write(JSONEncoder().encode(view()), to: statusURL)
+                try ledger.save(activationURL); changed = false
+            } catch {
+                ledger.accounts[id] = old
+                activationNotes[id] = "首次额度激活暂不可用。"
+                continue
+            }
+            await activate(id: id, auth: auth, ledger: &ledger, progress: progress)
+        }
+        if changed { try? ledger.save(activationURL) }
+    }
+
+    func refresh(force: Bool = false, progress: Progress? = nil) async -> Snapshot {
         if refreshing || switching || loginRunning || closing { return view() }
         do { try capture(); lastError = nil } catch {
             lastError = publicError(error)
@@ -146,93 +358,14 @@ actor Monitor {
         }
         if !force && Date().timeIntervalSince(lastAttempt) < 290 { return view() }
         refreshing = true; lastAttempt = Date()
-        for account in vault.accounts {
-            if closing { break }
-            guard let identity = try? account.auth.identity else { continue }
-            do {
-                let (auth, usage) = try await usable(account.auth, mayRefresh: identity.id != currentID)
-                guard !closing else { break }
-                usages[identity.id] = usage; errors[identity.id] = nil
-                await progress?(view())
-                guard !closing, let observation = usage.activation else { continue }
-                do {
-                    try PrivateFiles.write(JSONEncoder().encode(view()), to: statusURL)
-                    var ledger = try ActivationLedger.load(activationURL)
-                    let claim = ledger.observe(observation, id: identity.id, now: Date())
-                    try ledger.save(activationURL)
-                    if activationNotes[identity.id] != nil && hasDisplayedReset(usage, record: ledger.accounts[identity.id]) {
-                        activationNotes[identity.id] = nil
-                        await progress?(view())
-                        guard !closing else { break }
-                    }
-                    if claim && !closing {
-                        activationNotes[identity.id] = "正在激活首次额度。"
-                        await progress?(view())
-                        guard !closing else { break }
-                        let cancellation = ActivationCancellation(); activationCancellation = cancellation
-                        let run = runActivation
-                        let task = Task { await run(auth, cancellation) }; activationTask = task
-                        let succeeded = await task.value
-                        activationNotes[identity.id] = hasDisplayedReset(usage, record: ledger.accounts[identity.id]) ? nil :
-                            (succeeded ? "等待官方额度重置时间。" : "首次额度激活未完成，本周期不会自动重试。")
-                        activationTask = nil; activationCancellation = nil
-                        if var record = ledger.accounts[identity.id] {
-                            record.outcome = succeeded ? .completed : .failed
-                            ledger.accounts[identity.id] = record
-                            try? ledger.save(activationURL)
-                        }
-                        if !closing { await progress?(view()) }
-                        for readIndex in 0..<2 {
-                            if readIndex == 1 {
-                                for _ in 0..<20 {
-                                    if closing { break }
-                                    try? await Task.sleep(for: .milliseconds(100))
-                                }
-                            }
-                            guard !closing else { break }
-                            let read = readbackUsage
-                            let task = Task { try? await read(auth) }; readbackTask = task
-                            let result = await task.value; readbackTask = nil
-                            guard !closing else { break }
-                            if var readback = result {
-                                readback.subscriptionExpiresAt = usages[identity.id]?.subscriptionExpiresAt
-                                if let current = usages[identity.id]?.resetAllowance, let fresh = readback.resetAllowance,
-                                   current.availableCount == fresh.availableCount, current.applicableCount == fresh.applicableCount,
-                                   fresh.credits == nil, let credits = current.credits {
-                                    let kept = credits.filter { credit in
-                                        guard let expiry = credit.expiresAt, let server = readback.activation?.serverTime else { return true }
-                                        return expiry > server
-                                    }
-                                    readback.resetAllowance = ResetAllowance(availableCount: fresh.availableCount,
-                                        applicableCount: fresh.applicableCount, credits: kept)
-                                }
-                                usages[identity.id] = readback
-                                if let observed = readback.activation {
-                                    _ = ledger.observe(observed, id: identity.id, now: Date())
-                                    try? ledger.save(activationURL)
-                                    if hasDisplayedReset(readback, record: ledger.accounts[identity.id]) { activationNotes[identity.id] = nil }
-                                }
-                                await progress?(view())
-                                guard !closing else { break }
-                            }
-                        }
-                    }
-                } catch {
-                    if observation.unstarted && observation.allUnused && observation.sendAllowed {
-                        activationNotes[identity.id] = "首次额度激活暂不可用。"
-                    }
-                }
-
-            } catch {
-                usages[identity.id]?.subscriptionExpiresAt = nil
-                errors[identity.id] = publicError(error)
-            }
-        }
+        await progress?(view())
+        let ordered = profiles.sorted { $0.id == currentID && $1.id != currentID }
+        let fresh = await readAccounts(ordered, progress: progress)
+        await observeActivations(ordered, fresh: fresh, progress: progress)
         refreshing = false
         do {
             try capture()
-            let data = try JSONEncoder().encode(view())
-            try PrivateFiles.write(data, to: statusURL)
+            try PrivateFiles.write(JSONEncoder().encode(view()), to: statusURL)
         } catch { lastError = publicError(error) }
         return view()
     }
@@ -433,10 +566,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var startupTask: Task<Void, Never>?
     private var desktopApplications: NSKeyValueObservation?
     private var referenceExitTask: Task<Void, Never>?
+    private var nativeCheck: Task<Void, Never>?
+    private var themeCache = DesktopTheme.Cache()
+    private var memoryPressure: DispatchSourceMemoryPressure?
+    private var pathMonitor: NWPathMonitor?
+    private var online: Bool?
+    private var reconnectPending = false
 
 #if POTETO_TEST
-    private var presentationTheme: () -> DesktopTheme = DesktopTheme.load
-    private var presentationNativeRunning: () -> Bool = nativeClientIsRunning
+    private var presentationTheme: (() -> DesktopTheme)?
+    private var presentationNativeRunning: (() -> Bool)?
     private var presentationStartup: () -> Bool = { LoginStart.enabled }
     private var presentationScreen: (() -> NSSize)?
 #endif
@@ -463,8 +602,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 let desktopID = NativeChatReferences.desktopBundleID
                 let wasRunning = change.oldValue?.contains { $0.bundleIdentifier == desktopID } == true
                 let remainsRunning = change.newValue?.contains { $0.bundleIdentifier == desktopID } == true
-                guard wasRunning && !remainsRunning else { return }
-                Task { @MainActor [weak self] in self?.reconcileChatReferences(waitForChildExit: true) }
+                guard wasRunning != remainsRunning else { return }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if popover.isShown { updateNativeAvailability() }
+                    if !remainsRunning { reconcileChatReferences(waitForChildExit: true) }
+                }
             }
             NativeChatReferences.observerReady()
             reconcileChatReferences(waitForChildExit: false)
@@ -473,8 +616,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in Task { @MainActor in self?.refresh() } }
         timer?.tolerance = 30
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
+#if !POTETO_TEST
+        let paths = NWPathMonitor()
+        paths.pathUpdateHandler = { [weak self] path in
+            let connected = path.status == .satisfied
+            Task { @MainActor in self?.connectionChanged(connected) }
+        }
+        pathMonitor = paths
+        paths.start(queue: .main)
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        pressure.setEventHandler { [weak self] in self?.releaseHiddenPanel() }
+        memoryPressure = pressure
+        pressure.activate()
+#endif
+    }
+    // Keep a warm host for normal reopens. Under pressure macOS can reclaim
+    // the hidden view tree without evicting the monitor or any account state.
+    private func releaseHiddenPanel() {
+        guard !popover.isShown, let host = popover.contentViewController as? PanelHostingController,
+              host.view.window?.isVisible != true else { return }
+        host.stopSizeAnimation()
+        popover.contentViewController = nil
+        panel.resetAccountPreview()
+        panel.snapshot = latest
+        themeCache = DesktopTheme.Cache()
     }
     @objc private func wake() { refresh() }
+    private func connectionChanged(_ connected: Bool) {
+        let recovered = online == false && connected
+        online = connected
+        guard recovered, !terminating else { return }
+        if refreshTask != nil { reconnectPending = true }
+        else if needsRecovery { refresh(force: true) }
+    }
+    private var needsRecovery: Bool {
+        latest.accounts.contains { $0.isStale() || $0.error != nil || $0.usage == nil }
+    }
     private func reconcileChatReferences(waitForChildExit: Bool) {
         guard !terminating else { return }
         referenceExitTask?.cancel()
@@ -500,21 +677,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func refresh(force: Bool = false) {
+    private func refresh(force: Bool = false, manual: Bool = false) {
         guard !terminating, refreshTask == nil, !switching, login == nil else { return }
+        if manual { panel.manualRefresh = true }
         refreshTask = Task { [weak self] in
             guard let self else { return }
-            latest = await monitor.snapshot()
-            guard !terminating else { refreshTask = nil; return }
-            latest = Snapshot(accounts: latest.accounts, refreshing: true, error: latest.error, loginRunning: latest.loginRunning)
-            updateTitle(); render()
             let result = await monitor.refresh(force: force) { [weak self] snapshot in
                 await self?.publishProgress(snapshot)
             }
-            guard !terminating else { refreshTask = nil; return }
-            latest = result
-            updateTitle(); render()
             refreshTask = nil
+            if panel.manualRefresh { panel.manualRefresh = false }
+            guard !terminating else { return }
+            publishProgress(result)
+            if popover.isShown, nativeCheck == nil { updateNativeAvailability(forOpening: false) }
+            if reconnectPending {
+                reconnectPending = false
+                if online == true && needsRecovery { refresh(force: true) }
+            }
         }
     }
     private func publishProgress(_ snapshot: Snapshot) {
@@ -527,14 +706,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
 #if POTETO_TEST
-            panel.theme = presentationTheme()
+            let theme = presentationTheme?() ?? themeCache.load()
 #else
-            panel.theme = DesktopTheme.load()
+            let theme = themeCache.load()
 #endif
+            if panel.theme != theme { panel.theme = theme }
             render(forOpening: true)
             if popover.contentViewController == nil {
                 let hosting = PanelHostingController(rootView: PotetoPanel(state: panel,
-                    refresh: { [weak self] in self?.refresh(force: true) },
+                    refresh: { [weak self] in self?.refresh(force: true, manual: true) },
                     addAccount: { [weak self] in self?.addOrCancel() },
                     switchAccount: { [weak self] id in let row = NSMenuItem(); row.representedObject = id; self?.switchAccount(row) },
                     forget: { [weak self] id in let row = NSMenuItem(); row.representedObject = id; self?.forget(row) },
@@ -555,8 +735,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.activate(ignoringOtherApps: true)
         if let button = item.button { popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
         Task { [weak self] in
-            guard let self else { return }
-            latest = await monitor.snapshot(); updateTitle(); render()
+            guard let self, refreshTask == nil, !terminating else { return }
+            let snapshot = await monitor.snapshot()
+            guard refreshTask == nil, !terminating else { return }
+            publishProgress(snapshot)
         }
     }
     func popoverDidShow(_ notification: Notification) {
@@ -576,6 +758,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
     func popoverWillClose(_ notification: Notification) {
+        nativeCheck?.cancel(); nativeCheck = nil
+        if panel.manualRefresh { panel.manualRefresh = false }
         panel.cancelAccountHover()
         (popover.contentViewController as? PanelHostingController)?.stopSizeAnimation()
         stopPanelClickMonitors()
@@ -588,28 +772,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     private func updateTitle() {
         let current = latest.accounts.first(where: \.current)
-        if let account = current, account.error == nil, let usage = account.usage,
-           Date().timeIntervalSince(usage.checkedAt) < 600, let left = usage.ordinaryRemaining {
-            item.button?.title = "🥔 \(Int(left.rounded()))%"
-        } else { item.button?.title = latest.error != nil || current?.error != nil ? "🥔 !" : "🥔" }
+        let title: String
+        if let account = current, !account.isStale(), let left = account.usage?.ordinaryRemaining {
+            title = "🥔 \(Int(left.rounded()))%"
+        } else { title = latest.error != nil || current?.error != nil ? "🥔 !" : "🥔" }
+        if item.button?.title != title { item.button?.title = title }
+    }
+    private func updateNativeAvailability(forOpening: Bool = true) {
+#if POTETO_TEST
+        if let presentationNativeRunning {
+            panel.nativeRunning = presentationNativeRunning()
+            return
+        }
+#endif
+        nativeCheck?.cancel(); nativeCheck = nil
+        // The desktop app is a quick positive. A missing app does not rule out a CLI process.
+        let desktop = !NSRunningApplication.runningApplications(withBundleIdentifier: NativeChatReferences.desktopBundleID).isEmpty
+        if (desktop || forOpening) && !panel.nativeRunning { panel.nativeRunning = true }
+        guard !desktop else { return }
+        nativeCheck = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let running = await Task.detached(priority: .utility) { nativeClientIsRunning() }.value
+            guard let self, !Task.isCancelled else { return }
+            nativeCheck = nil
+            if popover.isShown, panel.nativeRunning != running { panel.nativeRunning = running }
+        }
     }
     private func render(forOpening: Bool = false) {
         guard popover.isShown || forOpening else { return }
+        if forOpening { updateNativeAvailability() }
+        if panel.snapshot != latest { panel.snapshot = latest }
+        if panel.busy != switching { panel.busy = switching }
+        guard forOpening else { return }
 #if POTETO_TEST
-        panel.snapshot = latest; panel.nativeRunning = presentationNativeRunning()
-        panel.busy = switching; panel.startup = presentationStartup()
-        if let screen = presentationScreen?() {
-            panel.availableScreenSize = screen
-        } else if let screen = item.button?.window?.screen ?? NSScreen.main {
-            panel.availableScreenSize = screen.visibleFrame.size
-        }
+        let startup = presentationStartup()
+        let size = presentationScreen?() ?? (item.button?.window?.screen ?? NSScreen.main)?.visibleFrame.size
 #else
-        panel.snapshot = latest; panel.nativeRunning = nativeClientIsRunning()
-        panel.busy = switching; panel.startup = LoginStart.enabled
-        if let screen = item.button?.window?.screen ?? NSScreen.main {
-            panel.availableScreenSize = screen.visibleFrame.size
-        }
+        let startup = LoginStart.enabled
+        let size = (item.button?.window?.screen ?? NSScreen.main)?.visibleFrame.size
 #endif
+        if panel.startup != startup { panel.startup = startup }
+        if let size, size != panel.availableScreenSize { panel.availableScreenSize = size }
     }
     private func alert(_ message: String, detail: String, confirm: String? = nil) -> Bool {
         popover.performClose(nil)
@@ -624,7 +827,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     @objc private func switchAccount(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String, let account = latest.accounts.first(where: { $0.id == id }) else { return }
-        if nativeClientIsRunning() { _ = alert("未切换", detail: PotetoError.running.errorDescription!); return }
+        guard !panel.nativeRunning, !switching, !latest.refreshing, !latest.loginRunning else { return }
         guard alert("切换到 \(account.email)？", detail: "", confirm: "确认切换") else { return }
         switching = true
         Task {
@@ -675,6 +878,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return .terminateLater
     }
     func applicationWillTerminate(_ notification: Notification) {
+        memoryPressure?.cancel(); memoryPressure = nil
+        pathMonitor?.cancel(); pathMonitor = nil
+        nativeCheck?.cancel()
         desktopApplications?.invalidate()
         referenceExitTask?.cancel()
         timer?.invalidate(); stopPanelClickMonitors()
@@ -743,7 +949,9 @@ extension AppDelegate {
     }
     func hidePresentationStatusItem() { item.isVisible = false }
     func preparePresentation() { preparePanelForShow() }
-    func refreshPresentation() { refresh(force: true) }
+    func refreshPresentation(manual: Bool = false) { refresh(force: true, manual: manual) }
+    func simulateConnection(_ connected: Bool) { connectionChanged(connected) }
+    func simulateMemoryPressure() { releaseHiddenPanel() }
     func setPresentationBusy(_ value: Bool) { switching = value }
     func receivePresentation(_ value: Snapshot) { latest = value; updateTitle(); render() }
     func finishPresentationFixture() async throws {

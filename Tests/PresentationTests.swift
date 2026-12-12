@@ -7,13 +7,19 @@ actor PresentationUsage {
     private(set) var reads = 0
     private var remaining: Double = 71
     private var paused = false
+    private var offline = false
     private var waiting: CheckedContinuation<Void, Never>?
     func configure(remaining: Double, paused: Bool = false) {
         self.remaining = remaining; self.paused = paused
     }
-    func read() async -> Usage {
+    func setOffline(_ value: Bool) { offline = value }
+    func read() async throws -> Usage {
         reads += 1
-        if paused { await withCheckedContinuation { waiting = $0 } }
+        if offline { throw PotetoError.network }
+        if paused {
+            paused = false
+            await withCheckedContinuation { waiting = $0 }
+        }
         return Usage(plan: "pro", windows: [
             UsageWindow(label: "Codex", durationMinutes: 300, remaining: remaining, reset: nil, ordinary: true)
         ], checkedAt: Date())
@@ -91,7 +97,7 @@ struct PresentationTests {
         let usage = PresentationUsage()
         var saves = 0, renewals = 0, safetyReads = 0
         let monitor = Monitor(authURL: authURL, statusURL: statusURL, load: { vault }, save: { _ in saves += 1 },
-            read: { _ in await usage.read() }, renew: { auth in renewals += 1; return auth },
+            read: { _ in try await usage.read() }, renew: { auth in renewals += 1; return auth },
             running: { safetyReads += 1; return false })
         let delegate = AppDelegate(monitor: monitor)
         var nativeReads = 0, startupReads = 0, screenReads = 0, themeReads = 0
@@ -178,9 +184,11 @@ struct PresentationTests {
             try check(controller.presentationHasSizeAnimation, "fixture starts the real size animation before close")
         }
         await usage.configure(remaining: 44, paused: true)
-        delegate.refreshPresentation(); await usage.waitForRead()
+        delegate.refreshPresentation(manual: true); await usage.waitForRead()
+        try check(state.manualRefresh, "only a user refresh shows a manual progress label")
         delegate.popoverWillClose(Notification(name: NSPopover.willCloseNotification))
         delegate.popoverDidClose(Notification(name: NSPopover.didCloseNotification))
+        try check(!state.manualRefresh, "closing clears the progress label even with an outstanding read")
         try check(!controller.presentationHasSizeAnimation && !controller.animatesSizeChanges && state.detailAccountID == nil && state.settings &&
                   delegate.presentationPopover.animates == popoverAnimation,
                   "close cancels animation and previews while preserving settings")
@@ -203,6 +211,44 @@ struct PresentationTests {
         try check(nativeReads == 3 && startupReads == 3 && screenReads == 3 && themeReads == 3,
                   "each explicit preparation reads fresh presentation inputs once")
         try check(await usage.reads == 12, "preparation never adds quota or Monitor reads")
+        delegate.simulateConnection(true)
+        delegate.simulateConnection(false)
+        delegate.simulateConnection(true)
+        try check(delegate.presentationRefreshTask == nil, "a fresh snapshot needs no reads after a path change")
+        delegate.simulateConnection(false)
+        await usage.setOffline(true)
+        delegate.refreshPresentation()
+        await delegate.presentationRefreshTask?.value
+        try check(delegate.presentationLatest.accounts.allSatisfy { $0.isStale() && $0.usage?.ordinaryRemaining == 44 } &&
+                  delegate.presentationTitle == "🥔 !" && !state.manualRefresh,
+                  "offline quota survives as stale data and is never advertised as live in the menu bar")
+        await usage.setOffline(false)
+        await usage.configure(remaining: 37)
+        delegate.simulateConnection(true)
+        delegate.simulateConnection(true)
+        await delegate.presentationRefreshTask?.value
+        try check(await usage.reads == 18 && quota(delegate.presentationLatest, 37) &&
+                  delegate.presentationTitle == "🥔 37%" && !state.manualRefresh,
+                  "reconnect refreshes stale accounts once without manual UI or an extra timer")
+        var cache = DesktopTheme.Cache()
+        let config = home.appendingPathComponent("test-theme.toml")
+        let light = "[desktop]\nappearanceTheme = \"light\"\nappearanceLightChromeTheme = {surface = \"#fafafa\", ink = \"#222222\", accent = \"#0077aa\"}"
+        try PrivateFiles.write(Data(light.utf8), to: config)
+        let initial = cache.load(from: config)
+        try check(initial == cache.load(from: config) && !initial.dark, "unchanged theme cache matches the file")
+        try PrivateFiles.write(Data(light.replacingOccurrences(of: "fafafa", with: "111111").utf8), to: config)
+        try check(cache.load(from: config).dark, "an atomic replacement with the same length invalidates the theme")
+        try FileManager.default.removeItem(at: config)
+        try check(cache.load(from: config) == .fallback(), "removed config never reuses stale cached colors")
+        delegate.simulateMemoryPressure()
+        try check(delegate.presentationPopover.contentViewController == nil &&
+                  quota(delegate.presentationLatest, 37) && state.settings,
+                  "memory pressure releases only the hidden host and preserves quota and settings")
+        delegate.preparePresentation()
+        try check(delegate.presentationPopover.contentViewController !== controller &&
+                  quota(state.snapshot, 37) && state.settings, "the host is rebuilt on demand")
+        _ = try geometry(delegate)
+        try check(await usage.reads == 18, "rebuilding the host does not trigger any network reads")
         try check(saves == 0 && renewals == 0 && safetyReads == 0 && (try Data(contentsOf: authURL)) == auths[0].data,
                   "presentation and refresh do not renew, save or switch fixture credentials")
         try check(!app.windows.contains { $0 !== statusWindow && $0.isVisible }, "fixture never displays content windows")

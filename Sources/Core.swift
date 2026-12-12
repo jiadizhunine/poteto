@@ -47,8 +47,10 @@ struct NativeAccountDescriptor: Equatable {
     let userId: String
 
     init(auth: AuthBundle) throws {
-        _ = try auth.identity
-        guard let jwt = try auth.token("id_token") else { throw PotetoError.invalidAuth }
+        try self.init(validated: auth.validated)
+    }
+    fileprivate init(validated: AuthBundle.Validated) throws {
+        let jwt = validated.idToken
         let parts = jwt.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3 else { throw PotetoError.invalidAuth }
         var payload = String(parts[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
@@ -70,6 +72,18 @@ struct NativeAccountDescriptor: Equatable {
 
 struct AuthBundle: Codable, Equatable, Sendable {
     let data: Data
+    // A short-lived result for a single request. Keep the original bytes as
+    // the only stored representation and validate them again after rotation.
+    fileprivate struct Validated: Sendable {
+        let identity: Identity
+        let idToken: String
+        let access: String?
+    }
+    private static func isToken(_ s: String) -> Bool {
+        guard !s.isEmpty, s.utf8.count <= 262_144 else { return false }
+        if s.utf8.allSatisfy({ (33...126).contains($0) }) { return true }
+        return !s.contains(where: { $0.isWhitespace || $0.isNewline })
+    }
     var document: [String: Any] {
         get throws {
             guard data.count <= 1_048_576,
@@ -78,17 +92,18 @@ struct AuthBundle: Codable, Equatable, Sendable {
                   let t = d["tokens"] as? [String: Any] else { throw PotetoError.invalidAuth }
             for key in ["access_token", "refresh_token", "id_token", "account_id"] {
                 if let v = t[key] {
-                    guard let s = v as? String, !s.isEmpty, s.utf8.count <= 262_144,
-                          !s.contains(where: { $0.isWhitespace || $0.isNewline }) else { throw PotetoError.invalidAuth }
+                    guard let s = v as? String, Self.isToken(s) else { throw PotetoError.invalidAuth }
                 }
             }
             return d
         }
     }
     func token(_ key: String) throws -> String? { (try document["tokens"] as? [String: Any])?[key] as? String }
-    var identity: Identity {
+    var identity: Identity { get throws { try validated.identity } }
+    fileprivate var validated: Validated {
         get throws {
-            guard let jwt = try token("id_token") else { throw PotetoError.invalidAuth }
+            guard let tokens = try document["tokens"] as? [String: Any],
+                  let jwt = tokens["id_token"] as? String else { throw PotetoError.invalidAuth }
             let parts = jwt.split(separator: ".", omittingEmptySubsequences: false)
             guard parts.count == 3, parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) }) else { throw PotetoError.invalidAuth }
             var b = String(parts[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
@@ -97,19 +112,19 @@ struct AuthBundle: Codable, Equatable, Sendable {
                   let claims = try JSONSerialization.jsonObject(with: decoded) as? [String: Any],
                   let subject = safeLabel(claims["email"]) ?? safeLabel(claims["sub"]) else { throw PotetoError.invalidAuth }
             let namespace = claims["https://api.openai.com/auth"] as? [String: Any] ?? [:]
-            let claimed = safeLabel(namespace["chatgpt_account_id"]), selected = try token("account_id")
+            let claimed = safeLabel(namespace["chatgpt_account_id"]), selected = tokens["account_id"] as? String
             if let claimed, let selected, claimed != selected { throw PotetoError.invalidAuth }
             guard let workspace = claimed ?? selected, safeLabel(workspace) != nil else { throw PotetoError.invalidAuth }
             let email = safeLabel(claims["email"]) ?? subject
             let idData = try JSONSerialization.data(withJSONObject: [email.lowercased(), workspace])
-            return Identity(id: idData.base64EncodedString(), email: email, workspace: workspace,
-                            plan: safeLabel(namespace["chatgpt_plan_type"], max: 60))
+            let identity = Identity(id: idData.base64EncodedString(), email: email, workspace: workspace,
+                                    plan: safeLabel(namespace["chatgpt_plan_type"], max: 60))
+            return Validated(identity: identity, idToken: jwt, access: tokens["access_token"] as? String)
         }
     }
     var refreshedAt: Date? {
         guard let d = try? document, let s = d["last_refresh"] as? String else { return nil }
-        let f = ISO8601DateFormatter(); f.formatOptions.insert(.withFractionalSeconds)
-        return f.date(from: s) ?? ISO8601DateFormatter().date(from: s)
+        return InternetDate.parse(s)
     }
     func replacingTokens(_ response: [String: Any]) throws -> AuthBundle {
         var d = try document, t = d["tokens"] as! [String: Any]
@@ -245,11 +260,14 @@ struct CreditBalance: Codable, Equatable, Sendable {
     let balance: String?
     let unlimited: Bool
     let expiresAt: Date?
-    var formattedBalance: String? {
-        guard let balance, let value = Decimal(string: balance, locale: Locale(identifier: "en_US_POSIX")) else { return nil }
+    private static let displayFormatter: NumberFormatter = {
         let formatter = NumberFormatter(); formatter.locale = Locale(identifier: "zh_CN")
         formatter.numberStyle = .decimal; formatter.maximumFractionDigits = 2
-        return formatter.string(from: NSDecimalNumber(decimal: value))
+        return formatter
+    }()
+    var formattedBalance: String? {
+        guard let balance, let value = Decimal(string: balance, locale: Locale(identifier: "en_US_POSIX")) else { return nil }
+        return Self.displayFormatter.string(from: NSDecimalNumber(decimal: value))
     }
 }
 struct ResetCredit: Codable, Equatable, Sendable {
@@ -273,7 +291,7 @@ struct ActivationObservation: Codable, Equatable, Sendable {
     let absoluteReset: Date?
     let serverTime: Date?
 }
-struct Usage: Codable, Sendable {
+struct Usage: Codable, Sendable, Equatable {
     let plan: String?
     let windows: [UsageWindow]
     let checkedAt: Date
@@ -281,7 +299,7 @@ struct Usage: Codable, Sendable {
     var resetAllowance: ResetAllowance?
     var activation: ActivationObservation?
     var subscriptionExpiresAt: Date?
-    var ordinaryRemaining: Double? { windows.filter(\.ordinary).map(\.remaining).min() }
+    var ordinaryRemaining: Double? { windows.lazy.filter(\.ordinary).map(\.remaining).min() }
     init(plan: String?, windows: [UsageWindow], checkedAt: Date, credits: CreditBalance? = nil, resetAllowance: ResetAllowance? = nil,
          activation: ActivationObservation? = nil, subscriptionExpiresAt: Date? = nil) {
         self.activation = activation
@@ -297,13 +315,23 @@ func allowanceCount(_ value: Any?) -> Int? {
     guard let n = number(value), n >= 0, n <= 1_000_000, n.rounded(.towardZero) == n else { return nil }
     return Int(n)
 }
+private enum InternetDate {
+    private static let lock = NSLock()
+    private static let precise: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private static let standard = ISO8601DateFormatter()
+    static func parse(_ text: String) -> Date? {
+        lock.lock(); defer { lock.unlock() }
+        return precise.date(from: text) ?? standard.date(from: text)
+    }
+}
 func serviceDate(_ value: Any?) -> Date? {
     if let n = number(value), n >= 0, n < 253_402_300_800 { return Date(timeIntervalSince1970: n) }
     guard let text = value as? String, text.count <= 60 else { return nil }
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let date = formatter.date(from: text) { return date }
-    formatter.formatOptions = [.withInternetDateTime]; return formatter.date(from: text)
+    return InternetDate.parse(text)
 }
 
 func parseSubscriptionPeriodEnd(_ data: Data, for owner: NativeAccountDescriptor) throws -> Date? {
@@ -524,46 +552,53 @@ enum OfficialHTTP {
         c.requestCachePolicy = .reloadIgnoringLocalCacheData; c.timeoutIntervalForRequest = 12; c.timeoutIntervalForResource = 20
         return URLSession(configuration: c, delegate: delegate, delegateQueue: nil)
     }()
+    private static let serverDate: DateFormatter = {
+        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0); formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss zzz"
+        return formatter
+    }()
     static func response(_ request: URLRequest) async throws -> (Int, Data, Date?) {
         guard (request.httpMethod == "GET" && (request.url == usage || request.url == resetCredits || request.url == accountCheck)) ||
               (request.httpMethod == "POST" && request.url == token) else { throw PotetoError.network }
         let (bytes, response) = try await session.bytes(for: request)
         guard let response = response as? HTTPURLResponse else { throw PotetoError.network }
-        var data = Data()
-        for try await byte in bytes { guard data.count < 262_144 else { throw PotetoError.malformed }; data.append(byte) }
-        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0); formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss zzz"
-        let serverTime = response.value(forHTTPHeaderField: "Date").flatMap { formatter.date(from: $0) }
-        return (response.statusCode, data, serverTime)
+        var buffer = [UInt8]()
+        buffer.reserveCapacity(Int(max(0, min(response.expectedContentLength, 262_144))))
+        for try await byte in bytes { guard buffer.count < 262_144 else { throw PotetoError.malformed }; buffer.append(byte) }
+        let serverTime = response.value(forHTTPHeaderField: "Date").flatMap { serverDate.date(from: $0) }
+        return (response.statusCode, Data(buffer), serverTime)
     }
     static func request(_ request: URLRequest) async throws -> (Int, Data) {
         let (code, data, _) = try await response(request); return (code, data)
     }
-    static func readUsage(_ auth: AuthBundle) async throws -> Usage { try await readUsage(auth, includeDetails: true) }
-    static func readUsageOnly(_ auth: AuthBundle) async throws -> Usage { try await readUsage(auth, includeDetails: false) }
     private static func accountRequest(_ url: URL, access: String, workspace: String) -> URLRequest {
         var request = URLRequest(url: url)
         request.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
         request.setValue(workspace, forHTTPHeaderField: "ChatGPT-Account-Id")
         return request
     }
-    private static func readSubscription(_ auth: AuthBundle, access: String) async throws -> Date? {
-        let owner = try NativeAccountDescriptor(auth: auth)
+    private static func readSubscription(_ validated: AuthBundle.Validated, access: String) async throws -> Date? {
+        let owner = try NativeAccountDescriptor(validated: validated)
         var request = accountRequest(accountCheck, access: access, workspace: owner.accountId)
         request.timeoutInterval = 8
         let (status, data) = try await self.request(request)
         guard status == 200 else { throw PotetoError.network }
         return try parseSubscriptionPeriodEnd(data, for: owner)
     }
-    private static func readUsage(_ auth: AuthBundle, includeDetails: Bool) async throws -> Usage {
-        let identity = try auth.identity
-        guard let access = try auth.token("access_token") else { throw PotetoError.loginRequired }
+    static func readUsageOnly(_ auth: AuthBundle) async throws -> Usage {
+        let validated = try auth.validated
+        let identity = validated.identity
+        guard let access = validated.access else { throw PotetoError.loginRequired }
         let req = accountRequest(usage, access: access, workspace: identity.workspace)
         let (code, data, serverTime) = try await response(req)
         if code == 401 { throw PotetoError.loginRequired }; guard code == 200 else { throw PotetoError.network }
-        var usage = try parseUsage(data, for: identity, serverTime: serverTime)
-        guard includeDetails else { return usage }
-        async let subscription: Date? = try? readSubscription(auth, access: access)
+        return try parseUsage(data, for: identity, serverTime: serverTime)
+    }
+    static func readDetails(_ auth: AuthBundle, usage initial: Usage) async -> Usage {
+        guard let validated = try? auth.validated, let access = validated.access else { return initial }
+        let identity = validated.identity
+        var usage = initial
+        async let subscription: Date? = try? readSubscription(validated, access: access)
         if let summary = usage.resetAllowance, summary.availableCount > 0, summary.credits == nil {
             let details = accountRequest(resetCredits, access: access, workspace: identity.workspace)
             // Optional expiry details must never turn a successful quota read into a failure.

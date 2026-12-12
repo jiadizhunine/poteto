@@ -8,12 +8,12 @@ struct ActivationLedger: Codable {
         let deadline: Date
         let observedAt: Date
     }
-    struct CycleReset: Codable {
+    struct CycleReset: Codable, Equatable {
         let previousDeadline: Date
         let observedAt: Date
     }
     enum Outcome: String, Codable { case claimed, completed, failed }
-    struct Record: Codable {
+    struct Record: Codable, Equatable {
         let slot: ActivationObservation.Slot
         let duration: Double
         let attemptedAt: Date

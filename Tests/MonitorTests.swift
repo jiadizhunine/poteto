@@ -28,6 +28,17 @@ actor Counter {
     var count = 0
     func increment() { count += 1 }
 }
+actor ReadProbe {
+    private(set) var order: [String] = []
+    private(set) var peak = 0
+    private var active = 0
+    func begin(_ id: String) {
+        order.append(id)
+        active += 1
+        peak = max(peak, active)
+    }
+    func finish() { active -= 1 }
+}
 func bundle(_ email: String, refresh: String = "fixture-refresh", refreshed: String = "2026-10-11T00:00:00Z", subscriptionExpiry: String? = nil) throws -> AuthBundle {
     var namespace: [String: Any] = ["chatgpt_account_id": "fixture", "chatgpt_plan_type": "pro"]
     if let subscriptionExpiry { namespace["chatgpt_subscription_active_until"] = subscriptionExpiry }
@@ -196,6 +207,47 @@ struct MonitorTests {
         check(try fileIs(a), "failed and recovered quota reads retain native credentials")
         print("poteto: manual refresh throttle/force/coalescing/native-running/recovery checks passed")
 
+        var all = Vault()
+        try all.put(b); try all.put(c); try all.put(a, fromNative: true)
+        let probe = ReadProbe(), staged = SnapshotCollector(), detailsGate = Gate()
+        let stagedCurrent = try a.identity.id
+        let stagedStatus = folder.appendingPathComponent("staged.json")
+        let stagedMonitor = Monitor(authURL: authFile, statusURL: stagedStatus, load: { all },
+            save: { _ in preconditionFailure("read-only refresh wrote the vault") },
+            read: { auth in
+                await probe.begin(try auth.identity.id)
+                try await Task.sleep(for: .milliseconds(30))
+                await probe.finish()
+                return use
+            }, details: { auth, quota in
+                await probe.begin("details")
+                if (try? auth.identity.id) == stagedCurrent { await detailsGate.pause() }
+                await probe.finish()
+                var enriched = quota
+                enriched.subscriptionExpiresAt = currentBillingDate
+                return enriched
+            }, running: { true })
+        let updating = Task { await stagedMonitor.refresh(force: true) { await staged.append($0) } }
+        await detailsGate.wait()
+        let provisional = await staged.snapshots
+        check(provisional.contains { $0.refreshing && $0.accounts.first?.current == true &&
+              $0.accounts.first?.usage?.ordinaryRemaining == 60 && $0.accounts.first?.subscriptionExpiresAt == nil },
+              "current quota appears while optional billing is still blocked")
+        check(!FileManager.default.fileExists(atPath: stagedStatus.path), "ordinary partial results stay off disk")
+        await detailsGate.release()
+        let complete = await updating.value
+        let order = await probe.order
+        check(order.prefix(2).contains(stagedCurrent) && order.count == 6 && !order.prefix(3).contains("details"),
+              "current account starts in the first wave, quotas before optional details")
+        check(await probe.peak == 2, "at most two independent accounts are queried together")
+        check(!complete.refreshing && complete.accounts.allSatisfy { $0.subscriptionExpiresAt == currentBillingDate },
+              "optional dates arrive for all three accounts")
+        let savedStatus = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: stagedStatus))
+        check(savedStatus == complete, "the final status is complete and durable")
+        check(complete.accounts.first?.isStale(at: use.checkedAt.addingTimeInterval(599)) == false &&
+              complete.accounts.first?.isStale(at: use.checkedAt.addingTimeInterval(600)) == true,
+              "a ten-minute old result is no longer presented as live")
+
         let observation = ActivationObservation(slot: .secondary, duration: 600, usedPercent: 0, unstarted: true,
                                                 allUnused: true, sendAllowed: true, absoluteReset: nil, serverTime: nil)
         let full = Usage(plan: "fixture", windows: [UsageWindow(label: "Codex", durationMinutes: 10, remaining: 100, reset: nil, ordinary: true)], checkedAt: Date(), activation: observation)
@@ -208,6 +260,8 @@ struct MonitorTests {
         let delivered = await progressSnapshots.snapshots
         check(delivered.contains { $0.refreshing && $0.accounts.first?.usage?.ordinaryRemaining == 100 },
               "fresh full quota reaches progress callback before activation completes")
+        let claimed = try ActivationLedger.load(folder.appendingPathComponent("progress-activation.json"))
+        check(claimed.accounts[stagedCurrent]?.outcome == .claimed, "the durable claim precedes the activation call")
         await progressGate.release(); _ = await progressRefresh.value
 
         let activationCounter = Counter(), activationStore = FakeVault(single)
@@ -219,7 +273,10 @@ struct MonitorTests {
                 await activationCounter.increment(); return true
             })
         _ = await activationMonitor.refresh(force: true)
+        let firstLedger = try PrivateFiles.snapshot(ledgerURL)
         _ = await activationMonitor.refresh(force: true)
+        check(try firstLedger != nil && PrivateFiles.snapshot(ledgerURL) == firstLedger,
+              "an unchanged observation does not rewrite the ledger")
         check(await activationCounter.count == 1, "manual refresh does not repeat a claimed activation")
         check(try fileIs(a), "activation preserves native auth")
         let restartMonitor = Monitor(authURL: authFile, statusURL: status, load: { activationStore.value }, save: activationStore.save,

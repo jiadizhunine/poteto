@@ -28,6 +28,13 @@ defer { try? FileManager.default.removeItem(at: folder) }
 let a = try fixtureAuth("a@example.invalid"), b = try fixtureAuth("b@example.invalid")
 try check(a.identity.email == "a@example.invalid", "identity")
 try check(a.identity.id != b.identity.id, "identity separation")
+for invalid in ["", "fixture token", "embedded\nline", "thin\u{2009}space", String(repeating: "x", count: 262_145)] {
+    try rejected("invalid refresh token in cached profile") {
+        _ = try fixtureAuth("fixture@example.invalid", refresh: invalid).identity
+    }
+}
+try check(try fixtureAuth("fixture@example.invalid", refresh: "a-b.c_+=/").token("refresh_token") == "a-b.c_+=/",
+          "punctuation in the original credential remains intact")
 let expiryDate = Date(timeIntervalSince1970: 1_900_000_000)
 let dated = try fixtureAuth("a@example.invalid", subscriptionExpiry: "2030-03-17T17:46:40Z", tokenExpiry: 1_800_000_000)
 try check(dated.identity == a.identity, "token dates do not change the account identity")
