@@ -74,6 +74,44 @@ struct PanelMotionSmoke {
         }
     }
 
+    static func verifyReopen(_ popover: NSPopover, hosting: PanelHostingController, state: PanelState,
+                             anchor: NSView, collapsed: NSRect) async throws {
+        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let observer = NotificationCenter.default.addObserver(forName: NSPopover.didCloseNotification,
+                                                               object: popover, queue: .main) { _ in
+            MainActor.assumeIsolated { state.resetAccountPreview() }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        for pinned in [true, false] {
+            guard let window = hosting.view.window else { throw Failure(message: "missing panel window") }
+            hosting.animatesSizeChanges = true
+            if pinned { toggle(state, "fixture-2", reduceMotion: reduce) }
+            else { state.hoverAccount("fixture-1", inside: true, reduceMotion: reduce) }
+            _ = try await sample(window, seconds: 0.65)
+            try check(window.frame.height > collapsed.height + 40, "details must be open at close")
+            state.cancelAccountHover()
+            hosting.stopSizeAnimation()
+            popover.performClose(nil)
+            let deadline = Date().addingTimeInterval(3)
+            while (window.isVisible || popover.isShown || state.detailAccountID != nil) && Date() < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try check(!window.isVisible && !popover.isShown && state.detailAccountID == nil,
+                      "popover did not close and clear the preview")
+            try await Task.sleep(for: .milliseconds(250))
+            hosting.prepareForShow()
+            popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+            guard let reopened = hosting.view.window, reopened.isVisible else {
+                throw Failure(message: "popover did not reopen")
+            }
+            let frames = try await sample(reopened, seconds: 0.65)
+            let gap = Int((reopened.frame.height - collapsed.height).rounded())
+            print("poteto: reopen after \(pinned ? "click" : "hover") gap \(gap) pt")
+            try check(frames.allSatisfy { abs($0.height - collapsed.height) <= 1 },
+                      "reopened panel retained the expanded height")
+        }
+    }
+
     static func verifyWheel(_ window: NSWindow) async throws {
         let scroll = try scrollView(window)
         let before = scroll.contentView.bounds.minY
@@ -124,6 +162,7 @@ struct PanelMotionSmoke {
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         anchor.isReleasedWhenClosed = false
         anchor.orderBack(nil)
+        hosting.prepareForShow()
         popover.show(relativeTo: anchor.contentView!.bounds, of: anchor.contentView!, preferredEdge: .minY)
         Task { @MainActor in
             var result: Int32 = 0
@@ -225,6 +264,10 @@ struct PanelMotionSmoke {
                 let afterStop = try await sample(window, seconds: 0.2)
                 try check(afterStop.allSatisfy { abs($0.height - stopped.height) <= 1 } && popover.animates,
                           "closing failed to cancel size animation or restore native popover animation")
+                state.resetAccountPreview()
+                _ = try await sample(window, seconds: 0.35)
+                try await verifyReopen(popover, hosting: hosting, state: state, anchor: anchor.contentView!,
+                                       collapsed: collapsed)
                 try check(unexpectedActions == 0, "fixture invoked an external account or app action")
                 print("poteto: repeated/cross-account/interrupted NSPopover motion and small-screen/multi-account native scrolling passed")
                 print("poteto: fixture simulated hover state; physical mouse delivery and subjective smoothness were not measured")
