@@ -14,9 +14,9 @@ poteto 显示官方 Codex 订阅的额度与重置时间，支持保存多个官
 
 ## 安装
 
-**v1.1.0** · [下载 DMG](https://github.com/jiadizhunine/poteto/releases/download/v1.1.0/poteto-v1.1.0-macos-universal.dmg) · [下载 ZIP](https://github.com/jiadizhunine/poteto/releases/download/v1.1.0/poteto-v1.1.0-macos-universal.zip) · [更新说明](https://github.com/jiadizhunine/poteto/releases/tag/v1.1.0)
+**v1.1.1** · [下载 DMG](https://github.com/jiadizhunine/poteto/releases/download/v1.1.1/poteto-v1.1.1-macos-universal.dmg) · [下载 ZIP](https://github.com/jiadizhunine/poteto/releases/download/v1.1.1/poteto-v1.1.1-macos-universal.zip) · [更新说明](https://github.com/jiadizhunine/poteto/releases/tag/v1.1.1)
 
-本次更新提升了菜单响应和额度刷新速度。
+修复了重新打开菜单时顶部偶尔出现大片空白的问题。
 
 两个安装包均支持 Apple Silicon 和 Intel。打开 DMG 或解压 ZIP，将 `poteto.app` 拖到 `/Applications` 或 `~/Applications`，然后打开。升级时先退出 poteto，在原位置替换应用。
 
