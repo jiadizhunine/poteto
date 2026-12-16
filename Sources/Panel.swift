@@ -244,6 +244,7 @@ final class PanelHostingController: NSViewController {
     }
     func prepareForShow() {
         stopSizeAnimation()
+        let previousSize = popover?.contentSize
         panelState.viewport.height = nil
         view.frame.size.width = panelState.bounds.width
         let hosting = view as! NSHostingView<PotetoPanel>
@@ -255,6 +256,11 @@ final class PanelHostingController: NSViewController {
         applySize(size)
         view.frame.size = size
         view.layoutSubtreeIfNeeded()
+        // AppKit can restore the hidden window's old height on show, even after contentSize changes.
+        if let popover, view.window != nil, previousSize != size {
+            popover.contentViewController = nil
+            popover.contentViewController = self
+        }
     }
     deinit { sizeChange?.invalidate() }
 }
