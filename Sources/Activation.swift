@@ -8,9 +8,18 @@ extension ActivationObservation {
 }
 
 struct ActivationLedger: Codable {
+    // API deadlines and HTTP Date are both expressed in whole seconds.
+    private static let precision: TimeInterval = 1
     struct Boundary: Codable, Equatable {
         let deadline: Date
         let observedAt: Date
+
+        func matches(_ next: Boundary) -> Bool {
+            let drift = abs(next.deadline.timeIntervalSince(deadline))
+            let elapsed = next.observedAt.timeIntervalSince(observedAt)
+            // Quick reads moving one second per second cannot confirm a timer.
+            return drift == 0 || (drift <= precision && elapsed > drift + precision)
+        }
     }
     struct CycleReset: Codable, Equatable {
         let previousDeadline: Date
@@ -25,14 +34,14 @@ struct ActivationLedger: Codable {
         init?(_ observation: ActivationObservation) {
             guard observation.canActivate, let server = observation.serverTime,
                   let end = observation.absoluteReset, end > server,
-                  abs(end.timeIntervalSince(server) - observation.duration) <= 1 else { return nil }
+                  abs(end.timeIntervalSince(server) - observation.duration) <= precision else { return nil }
             slot = observation.slot; duration = observation.duration
             deadline = end; observedAt = server
         }
         func advances(_ first: Rolling?) -> Bool {
             guard let first, slot == first.slot, duration == first.duration,
                   observedAt > first.observedAt, deadline > first.deadline else { return false }
-            return abs(deadline.timeIntervalSince(first.deadline) - observedAt.timeIntervalSince(first.observedAt)) <= 1
+            return abs(deadline.timeIntervalSince(first.deadline) - observedAt.timeIntervalSince(first.observedAt)) <= precision
         }
     }
     enum Outcome: String, Codable { case claimed, completed, failed }
@@ -117,6 +126,7 @@ struct ActivationLedger: Codable {
         record.slot = observation.slot
         if let end = record.confirmed, candidate {
             let previousDeadline = max(end, record.pending?.deadline ?? end)
+            if let next = observation.absoluteReset, next.timeIntervalSince(previousDeadline) <= Self.precision { return false }
             record = firstClaim(after: CycleReset(previousDeadline: previousDeadline, observedAt: server))
             return true
         }
@@ -131,9 +141,10 @@ struct ActivationLedger: Codable {
         }
         guard !observation.unstarted, let deadline = observation.absoluteReset, deadline > server else { return false }
         // A delayed read of the replaced timer cannot authorize another send.
-        if let reset = record.cycleReset, deadline <= reset.previousDeadline { return false }
-        if record.pending?.deadline == deadline { record.confirmed = deadline }
-        record.pending = Boundary(deadline: deadline, observedAt: server)
+        if let reset = record.cycleReset, deadline.timeIntervalSince(reset.previousDeadline) <= Self.precision { return false }
+        let current = Boundary(deadline: deadline, observedAt: server)
+        if record.pending?.matches(current) == true { record.confirmed = deadline }
+        record.pending = current
         return false
     }
 }
