@@ -345,13 +345,16 @@ struct PotetoPanel: View {
     }
     @ViewBuilder
     private func accountDetails(_ account: AccountView) -> some View {
+        let timerRow = account.usage?.windows.firstIndex {
+            $0.ordinary && $0.reset == nil && $0.durationMinutes * 60 == account.usage?.activation?.duration
+        }
         VStack(alignment: .leading, spacing: 7) {
             if let usage = account.usage {
                 if account.isStale() {
                     Text("上次更新 \(panelDateFormatter.string(from: usage.checkedAt)) · 非实时")
                         .font(.caption).foregroundStyle(Color(theme.accent))
                 }
-                ForEach(Array(usage.windows.enumerated()), id: \.offset) { _, window in
+                ForEach(Array(usage.windows.enumerated()), id: \.offset) { index, window in
                     HStack {
                         Text("\(window.label) · \(period(window.durationMinutes))")
                         Spacer(); Text("剩余 \(Int(window.remaining.rounded()))%").monospacedDigit()
@@ -366,7 +369,10 @@ struct PotetoPanel: View {
                         }
                     }.frame(height: 4)
                     if let date = window.reset { Text("重置：\(deadlineText(date))").font(.caption).foregroundStyle(Color(theme.ink).opacity(0.6)).fixedSize(horizontal: false, vertical: true) }
-                    else { Text("重置时间暂不可确定").font(.caption).foregroundStyle(Color(theme.ink).opacity(0.6)).fixedSize(horizontal: false, vertical: true) }
+                    else {
+                        let note = timerRow == index ? account.activationNote : nil
+                        Text(note ?? "重置时间暂不可确定").font(.caption).foregroundStyle(Color(theme.ink).opacity(0.6)).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 if let balance = usage.credits {
                     HStack { Text("账户余额"); Spacer(); Text(balance.unlimited ? "不限额" : (balance.formattedBalance ?? "未返回")).monospacedDigit() }
@@ -388,7 +394,7 @@ struct PotetoPanel: View {
                 Text(account.subscriptionExpiresAt.map { "订阅到期：\(deadlineText($0))" } ?? "订阅到期暂不可确定")
                     .font(.caption).foregroundStyle(Color(theme.ink).opacity(0.6)).fixedSize(horizontal: false, vertical: true)
             }
-            if let note = account.activationNote { Text(note).font(.caption).foregroundStyle(Color(theme.ink).opacity(0.6)).fixedSize(horizontal: false, vertical: true) }
+            if timerRow == nil, let note = account.activationNote { Text(note).font(.caption).foregroundStyle(Color(theme.ink).opacity(0.6)).fixedSize(horizontal: false, vertical: true) }
             if let error = account.error { Text(error).foregroundStyle(Color(theme.accent)).fixedSize(horizontal: false, vertical: true) }
             action("切换到此账号…", "arrow.triangle.2.circlepath", disabled: state.nativeRunning || state.busy || state.snapshot.refreshing || state.snapshot.loginRunning) { switchAccount(account.id) }
             if !account.current { action("移除此账号…", "minus.circle", disabled: state.busy || state.snapshot.refreshing || state.snapshot.loginRunning) { forget(account.id) } }

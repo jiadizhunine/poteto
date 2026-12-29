@@ -36,7 +36,7 @@ Manage launch at login in settings. After moving the app, enable launch at login
   <a href="assets/screenshot-redacted.png"><img src="assets/screenshot-redacted.png" width="224" alt="poteto usage details"></a>
 </p>
 
-On each refresh, if all standard usage windows are full, the reset timer has not started, and the account can send, poteto starts the timer with a short message in a temporary session using that account's default model. This applies to scheduled and early resets, uses a small amount of quota, and sends at most once per cycle.
+After a scheduled or early reset, poteto sends a short message in a temporary session using the account's default model if all standard usage windows are full, the timer has yet to start, and the account can send. It retries once only if two consecutive refreshes still meet those conditions and the reset time keeps moving forward with each check. These messages use a small amount of quota. The two-message limit per account and cycle survives restarts, account switches, and manual refreshes.
 
 ChatGPT desktop versions with a shared layout retain local projects and their chat assignments when you switch accounts. Cloud projects stay with their original account.
 

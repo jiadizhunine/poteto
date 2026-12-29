@@ -428,14 +428,20 @@ struct PanelInteractionTests {
 
     static func subscriptionRenderingTests() throws {
         let expiry = Date(timeIntervalSince1970: 1_900_000_000)
-        func renderedRows(identityPlan: String, usagePlan: String, subscriptionDate: Date?) throws -> [(String, CGFloat)] {
+        func renderedRows(identityPlan: String, usagePlan: String, subscriptionDate: Date?,
+                          waiting: Bool = false) throws -> [(String, CGFloat)] {
             let state = PanelState()
             state.availableScreenSize = NSSize(width: 800, height: 600)
-            let usage = Usage(plan: usagePlan, windows: [], checkedAt: expiry,
+            let quota = UsageWindow(label: "Codex", durationMinutes: 10080, remaining: 100, reset: nil, ordinary: true)
+            let observation = ActivationObservation(slot: .primary, duration: 604800, usedPercent: 0, unstarted: true,
+                allUnused: true, sendAllowed: true, absoluteReset: nil, serverTime: nil)
+            let usage = Usage(plan: usagePlan, windows: waiting ? [quota] : [], checkedAt: expiry,
                 resetAllowance: ResetAllowance(availableCount: 1, applicableCount: 1,
-                    credits: [ResetCredit(id: "fixture-reset", title: "额度重置", expiresAt: expiry)]))
+                    credits: [ResetCredit(id: "fixture-reset", title: "额度重置", expiresAt: expiry)]),
+                activation: waiting ? observation : nil)
             let account = AccountView(id: "fixture", email: "fixture@example.invalid", workspace: "fixture", current: true,
-                plan: identityPlan, usage: usage, error: "测试错误", activationNote: "激活提示", subscriptionExpiresAt: subscriptionDate)
+                plan: identityPlan, usage: usage, error: "测试错误", activationNote: waiting ? "已补发，等待重置时间" : "激活提示",
+                subscriptionExpiresAt: subscriptionDate)
             state.snapshot = Snapshot(accounts: [account], refreshing: false, error: nil, loginRunning: false)
             state.previewAccount(account.id)
             let hosting = NSHostingView(rootView: PotetoPanel(state: state, refresh: {}, addAccount: {},
@@ -478,6 +484,11 @@ struct PanelInteractionTests {
         let unknown = try renderedRows(identityPlan: "pro", usagePlan: "pro", subscriptionDate: nil)
         try check(position("订阅到期暂不可确定", in: unknown) != nil,
                   "a paid tier with no verified billing date shows an unknown date")
+        let waiting = try renderedRows(identityPlan: "pro", usagePlan: "pro", subscriptionDate: expiry, waiting: true)
+        let notices = waiting.filter { $0.0.contains("已补发") }
+        try check(notices.count == 1 && notices[0].1 > (position("可用重置", in: waiting) ?? 1) &&
+                  position("重置时间暂不可确定", in: waiting) == nil,
+                  "one retry notice replaces the unknown timer directly below its quota bar: \(waiting.map(\.0))")
     }
 
     static func main() async {

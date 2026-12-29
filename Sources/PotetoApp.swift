@@ -170,10 +170,15 @@ actor Monitor {
         }
         return (auth, await readDetails?(auth, quota) ?? quota)
     }
-    private func hasDisplayedReset(_ usage: Usage, record: ActivationLedger.Record?) -> Bool {
-        guard let record, let observation = usage.activation, observation.slot == record.slot,
-              observation.duration == record.duration, let reset = observation.absoluteReset else { return false }
-        return usage.windows.contains { $0.ordinary && $0.durationMinutes * 60 == record.duration && $0.reset == reset }
+    private func timerNote(_ observation: ActivationObservation, record: ActivationLedger.Record?) -> String? {
+        guard observation.canActivate, let record else { return nil }
+        if observation.duration != record.duration || observation.slot != record.slot { return "正在确认新的额度周期…" }
+        let retried = record.retryAt != nil
+        switch record.outcome {
+        case .completed: return retried ? "已补发，等待重置时间" : "已发送，等待重置时间"
+        case .failed: return retried ? "补发未完成，本轮已停止发送" : "激活未完成，等待下次确认"
+        case .claimed: return "等待确认重置时间"
+        }
     }
     // Keep verified, still-compatible details stable during a quota-only update.
     // A completed detail request always replaces them, including an absent date.
@@ -276,7 +281,7 @@ actor Monitor {
 
     private func activate(id: String, auth: AuthBundle, ledger: inout ActivationLedger,
                           progress: Progress?) async {
-        activationNotes[id] = "正在激活首次额度。"
+        activationNotes[id] = ledger.accounts[id]?.retryAt == nil ? "正在激活额度计时…" : "正在补发激活消息…"
         await progress?(view())
         guard !closing else { return }
         let cancellation = ActivationCancellation(); activationCancellation = cancellation
@@ -284,8 +289,10 @@ actor Monitor {
         let task = Task { await run(auth, cancellation) }; activationTask = task
         let succeeded = await task.value
         activationTask = nil; activationCancellation = nil
-        activationNotes[id] = succeeded ? "等待官方额度重置时间。" : "首次额度激活未完成，本周期不会自动重试。"
         ledger.accounts[id]?.outcome = succeeded ? .completed : .failed
+        if let observation = usages[id]?.activation {
+            activationNotes[id] = timerNote(observation, record: ledger.accounts[id])
+        }
         try? ledger.save(activationURL)
         if !closing { await progress?(view()) }
         for index in 0..<2 {
@@ -303,22 +310,20 @@ actor Monitor {
             usages[id] = readback
             if let observed = readback.activation {
                 let old = ledger.accounts[id]
-                _ = ledger.observe(observed, id: id, now: Date())
+                _ = ledger.observe(observed, id: id, now: Date(), readback: true)
                 if ledger.accounts[id] != old { try? ledger.save(activationURL) }
-                if hasDisplayedReset(readback, record: ledger.accounts[id]) { activationNotes[id] = nil }
-            }
+                activationNotes[id] = timerNote(observed, record: ledger.accounts[id])
+            } else { activationNotes[id] = nil }
             await progress?(view())
         }
     }
     private func observeActivations(_ ordered: [Profile], fresh: [String: AuthBundle], progress: Progress?) async {
-        guard !closing, fresh.keys.contains(where: { usages[$0]?.activation != nil }) else { return }
+        guard !closing, !ordered.isEmpty else { return }
         var ledger: ActivationLedger
         do { ledger = try ActivationLedger.load(activationURL) }
         catch {
             for id in fresh.keys {
-                if let observation = usages[id]?.activation, observation.unstarted && observation.allUnused && observation.sendAllowed {
-                    activationNotes[id] = "首次额度激活暂不可用。"
-                }
+                activationNotes[id] = usages[id]?.activation?.canActivate == true ? "额度激活暂不可用" : nil
             }
             return
         }
@@ -326,22 +331,33 @@ actor Monitor {
         for profile in ordered {
             guard !closing else { break }
             let id = profile.id
-            guard let auth = fresh[id], let usage = usages[id], let observation = usage.activation else { continue }
-            let old = ledger.accounts[id]
-            let claim = ledger.observe(observation, id: id, now: Date())
-            if ledger.accounts[id] != old { changed = true }
-            if activationNotes[id] != nil && hasDisplayedReset(usage, record: ledger.accounts[id]) {
+            guard let auth = fresh[id], let observation = usages[id]?.activation else {
+                // An interrupted sequence must start over on the next successful refresh.
+                if ledger.accounts[id]?.rolling != nil {
+                    ledger.accounts[id]?.rolling = nil
+                    changed = true
+                }
                 activationNotes[id] = nil
-                await progress?(view())
+                continue
             }
-            guard claim && !closing else { continue }
+            let before = ledger
+            let claim = ledger.observe(observation, id: id, now: Date())
+            if ledger.accounts[id] != before.accounts[id] { changed = true }
+            if !claim {
+                let note = timerNote(observation, record: ledger.accounts[id])
+                if activationNotes[id] != note {
+                    activationNotes[id] = note
+                    await progress?(view())
+                }
+                continue
+            }
             // A claim is the one checkpoint that cannot wait for the end of a refresh.
             do {
                 try PrivateFiles.write(JSONEncoder().encode(view()), to: statusURL)
                 try ledger.save(activationURL); changed = false
             } catch {
-                ledger.accounts[id] = old
-                activationNotes[id] = "首次额度激活暂不可用。"
+                ledger = before
+                activationNotes[id] = "额度激活暂不可用"
                 continue
             }
             await activate(id: id, auth: auth, ledger: &ledger, progress: progress)

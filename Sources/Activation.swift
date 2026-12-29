@@ -3,6 +3,10 @@ import AppKit
 import Darwin
 import Security
 
+extension ActivationObservation {
+    var canActivate: Bool { unstarted && usedPercent == 0 && allUnused && sendAllowed }
+}
+
 struct ActivationLedger: Codable {
     struct Boundary: Codable, Equatable {
         let deadline: Date
@@ -12,18 +16,47 @@ struct ActivationLedger: Codable {
         let previousDeadline: Date
         let observedAt: Date
     }
+    struct Rolling: Codable, Equatable {
+        let slot: ActivationObservation.Slot
+        let duration: Double
+        let deadline: Date
+        let observedAt: Date
+
+        init?(_ observation: ActivationObservation) {
+            guard observation.canActivate, let server = observation.serverTime,
+                  let end = observation.absoluteReset, end > server,
+                  abs(end.timeIntervalSince(server) - observation.duration) <= 1 else { return nil }
+            slot = observation.slot; duration = observation.duration
+            deadline = end; observedAt = server
+        }
+        func advances(_ first: Rolling?) -> Bool {
+            guard let first, slot == first.slot, duration == first.duration,
+                  observedAt > first.observedAt, deadline > first.deadline else { return false }
+            return abs(deadline.timeIntervalSince(first.deadline) - observedAt.timeIntervalSince(first.observedAt)) <= 1
+        }
+    }
     enum Outcome: String, Codable { case claimed, completed, failed }
     struct Record: Codable, Equatable {
-        let slot: ActivationObservation.Slot
+        var slot: ActivationObservation.Slot
         let duration: Double
         let attemptedAt: Date
         var outcome: Outcome
         var pending: Boundary?
         var confirmed: Date?
         var cycleReset: CycleReset? = nil
+        // Optional fields keep v1 claims spent across upgrades, even after an early reset.
+        var claimServerTime: Date? = nil
+        var rolling: Rolling? = nil
+        var retryAt: Date? = nil
+
+        var lastObservation: Date? {
+            [claimServerTime, cycleReset?.observedAt, pending?.observedAt, rolling?.observedAt].compactMap { $0 }.max()
+        }
     }
     var version = 1
     var accounts: [String: Record] = [:]
+    // Retain one budget per observed duration if a plan switches back and forth.
+    private var otherWindows: [String: [Record]]?
 
     static func load(_ url: URL) throws -> ActivationLedger {
         guard let data = try PrivateFiles.read(url) else { return ActivationLedger() }
@@ -38,23 +71,62 @@ struct ActivationLedger: Codable {
         defer { close(fd) }
         guard fsync(fd) == 0 else { throw PotetoError.privateFile }
     }
-    mutating func observe(_ observation: ActivationObservation, id: String, now: Date) -> Bool {
-        let candidate = observation.unstarted && observation.allUnused && observation.sendAllowed
+    mutating func observe(_ observation: ActivationObservation, id: String, now: Date,
+                          readback: Bool = false) -> Bool {
+        // Reads from the very same turn can confirm a fixed timer, never consume a send.
+        if readback && observation.unstarted { return false }
+        let candidate = observation.canActivate
+        func firstClaim(after reset: CycleReset? = nil) -> Record {
+            Record(slot: observation.slot, duration: observation.duration, attemptedAt: now,
+                   outcome: .claimed, pending: nil, confirmed: nil, cycleReset: reset,
+                   claimServerTime: observation.serverTime)
+        }
         guard var record = accounts[id] else {
             guard candidate else { return false }
-            accounts[id] = Record(slot: observation.slot, duration: observation.duration, attemptedAt: now,
-                                  outcome: .claimed, pending: nil, confirmed: nil)
+            accounts[id] = firstClaim()
             return true
         }
-        guard record.slot == observation.slot, record.duration == observation.duration,
-              let server = observation.serverTime else { return false }
-        if let lastObserved = record.pending?.observedAt ?? record.cycleReset?.observedAt,
-           server <= lastObserved { return false }
+        defer { accounts[id] = record }
+        let latest = record.lastObservation
+        if !candidate { record.rolling = nil }
+        guard let server = observation.serverTime else { record.rolling = nil; return false }
+        if let latest, server <= latest { return false }
+
+        let sample = Rolling(observation)
+        let advancing = sample?.advances(record.rolling) == true
+        record.rolling = nil
+        if record.duration != observation.duration {
+            var others = otherWindows?[id] ?? []
+            let index = others.firstIndex { $0.duration == observation.duration }
+            // An unfamiliar length must repeat before it can open a new budget.
+            if candidate && !advancing { record.rolling = sample; return false }
+            guard candidate || (index != nil && !observation.unstarted) else { return false }
+            let saved = index.map { others.remove(at: $0) }
+            if let previous = saved?.lastObservation, server <= previous { return false }
+            others.append(record)
+            if otherWindows == nil { otherWindows = [:] }
+            otherWindows?[id] = others
+            guard let saved else { record = firstClaim(); return true }
+            record = saved
+        }
+        // A primary/secondary slot change alone never resets the budget.
+        if candidate && record.slot != observation.slot && !advancing {
+            record.rolling = sample
+            return false
+        }
+        record.slot = observation.slot
         if let end = record.confirmed, candidate {
             let previousDeadline = max(end, record.pending?.deadline ?? end)
-            accounts[id] = Record(slot: record.slot, duration: record.duration, attemptedAt: now,
-                                  outcome: .claimed, pending: nil, confirmed: nil,
-                                  cycleReset: CycleReset(previousDeadline: previousDeadline, observedAt: server))
+            record = firstClaim(after: CycleReset(previousDeadline: previousDeadline, observedAt: server))
+            return true
+        }
+        if candidate {
+            guard record.retryAt == nil, let sample else { return false }
+            guard advancing else { record.rolling = sample; return false }
+            record.retryAt = now
+            record.claimServerTime = server
+            record.outcome = .claimed
+            record.pending = nil
             return true
         }
         guard !observation.unstarted, let deadline = observation.absoluteReset, deadline > server else { return false }
@@ -62,7 +134,6 @@ struct ActivationLedger: Codable {
         if let reset = record.cycleReset, deadline <= reset.previousDeadline { return false }
         if record.pending?.deadline == deadline { record.confirmed = deadline }
         record.pending = Boundary(deadline: deadline, observedAt: server)
-        accounts[id] = record
         return false
     }
 }
