@@ -42,6 +42,28 @@ struct ActivationTests {
             precondition(!ledger.observe(sample(t, week), id: "first", now: date(t)))
             precondition(!ledger.observe(sample(t, month), id: "second", now: date(t)))
         }
+        // The service can round the same deadline up or down by a second between reads.
+        for drift in [-1.0, 1.0] {
+            var rounded = ledger
+            let deadline = 7500 + week - 3
+            precondition(!rounded.observe(sample(7500, week, end: deadline), id: "first", now: date(7500)))
+            rounded = try restart(rounded)
+            precondition(!rounded.observe(sample(7803, week, end: deadline + drift), id: "first", now: date(7803)))
+            precondition(rounded.accounts["first"]?.confirmed == date(deadline + drift),
+                         "a countdown that decreased by five minutes confirms despite rounding")
+            precondition(rounded.observe(sample(8200, week), id: "first", now: date(8200)))
+            for t in [8300.0, 8600.0] {
+                precondition(!rounded.observe(sample(t, week, end: deadline + drift + 1), id: "first", now: date(t)))
+            }
+            precondition(rounded.accounts["first"]?.confirmed == nil,
+                         "a rounded reading from the old window cannot reopen a spent cycle")
+        }
+        var moving = ledger
+        for t in [7500.0, 7501.0, 7502.0, 7800.0] {
+            precondition(!moving.observe(sample(t, week, end: t + week - 3), id: "first", now: date(t)))
+        }
+        precondition(moving.accounts["first"]?.confirmed == nil,
+                     "a deadline advancing with the query clock is never fixed")
         precondition(!ledger.observe(sample(7300, month), id: "first", now: date(7300)))
         precondition(ledger.observe(sample(7400, month), id: "first", now: date(7400)))
         ledger.accounts["first"]?.outcome = .completed
