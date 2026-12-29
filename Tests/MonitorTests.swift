@@ -32,10 +32,24 @@ actor ReadProbe {
     private(set) var order: [String] = []
     private(set) var peak = 0
     private var active = 0
-    func begin(_ id: String) {
+    private var slowRead: CheckedContinuation<Void, Never>?
+    func begin(_ id: String) async {
         order.append(id)
         active += 1
         peak = max(peak, active)
+        // Hold one slot so the third callback identifies the next queued job.
+        // If both slots open together, Swift can start the fourth job first.
+        if order.count == 1 {
+            let timeout = Task {
+                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                preconditionFailure("the other read slot did not make progress")
+            }
+            await withCheckedContinuation { slowRead = $0 }
+            timeout.cancel()
+        } else if order.count == 3 {
+            slowRead?.resume()
+            slowRead = nil
+        }
     }
     func finish() { active -= 1 }
 }
@@ -216,7 +230,6 @@ struct MonitorTests {
             save: { _ in preconditionFailure("read-only refresh wrote the vault") },
             read: { auth in
                 await probe.begin(try auth.identity.id)
-                try await Task.sleep(for: .milliseconds(30))
                 await probe.finish()
                 return use
             }, details: { auth, quota in
