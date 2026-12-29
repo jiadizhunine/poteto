@@ -288,6 +288,46 @@ struct MonitorTests {
         _ = await restartMonitor.refresh(force: true)
         check(await activationCounter.count == 1, "corrupt ledger fails closed")
 
+        let rollingLedger = folder.appendingPathComponent("rolling.json")
+        let sends = Counter(), reads = Counter()
+        func rollingUsage(_ t: Double) -> Usage {
+            let server = Date(timeIntervalSinceReferenceDate: t)
+            let observed = ActivationObservation(slot: .secondary, duration: 600, usedPercent: 0, unstarted: true,
+                allUnused: true, sendAllowed: true, absoluteReset: server.addingTimeInterval(600), serverTime: server)
+            return Usage(plan: "fixture", windows: full.windows, checkedAt: server, activation: observed)
+        }
+        func independentRefresh(_ t: Double, fail: Bool = false) async -> Snapshot {
+            let restarted = Monitor(authURL: authFile, statusURL: status, load: { activationStore.value }, save: activationStore.save,
+                read: { _ in
+                    if fail { throw PotetoError.network }
+                    return rollingUsage(t)
+                }, readback: { _ in
+                    await reads.increment()
+                    return rollingUsage(t + Double(await reads.count))
+                }, running: { false }, activationURL: rollingLedger,
+                activate: { _, _ in
+                    let record = try? ActivationLedger.load(rollingLedger).accounts[stagedCurrent]
+                    precondition(record?.outcome == .claimed)
+                    await sends.increment()
+                    return true
+                })
+            return await restarted.refresh(force: true)
+        }
+        _ = await independentRefresh(10)
+        _ = await independentRefresh(20)
+        check(await sends.count == 1, "the two immediate readbacks never trigger or consume a retry")
+        _ = await independentRefresh(30, fail: true)
+        _ = await independentRefresh(40)
+        check(await sends.count == 1, "a failed read interrupts the rolling evidence")
+        _ = await independentRefresh(50)
+        check(await sends.count == 2, "two fresh advancing windows permit the one follow-up")
+        _ = await independentRefresh(60)
+        let waiting = await independentRefresh(70)
+        check(await sends.count == 2, "relaunch and another pair of manual refreshes cannot exceed two")
+        check(waiting.accounts.first?.activationNote?.contains("已补发") == true,
+              "the persisted retry explains why the timer is still pending")
+        check(try fileIs(a), "rolling retries leave the native login untouched")
+
         let visibleReset = Date(timeIntervalSince1970: 2_000_000_000)
         let resetObservation = ActivationObservation(slot: .secondary, duration: 600, usedPercent: 0, unstarted: false,
             allUnused: true, sendAllowed: true, absoluteReset: visibleReset, serverTime: nil)

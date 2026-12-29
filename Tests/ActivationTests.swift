@@ -3,7 +3,73 @@ import Foundation
 @main
 struct ActivationTests {
     static func tryValue(_ body: () throws -> Bool) -> Bool { (try? body()) == true }
+    static func checkRollingTimers() throws {
+        let week = 604800.0, month = 2592000.0
+        func date(_ t: Double) -> Date { Date(timeIntervalSinceReferenceDate: t) }
+        func sample(_ t: Double, _ duration: Double, allowed: Bool = true, full: Bool = true,
+                    slot: ActivationObservation.Slot = .primary, end: Double? = nil) -> ActivationObservation {
+            ActivationObservation(slot: slot, duration: duration, usedPercent: 0,
+                unstarted: end == nil, allUnused: full, sendAllowed: allowed,
+                absoluteReset: date(end ?? (t + duration)), serverTime: date(t))
+        }
+        func restart(_ value: ActivationLedger) throws -> ActivationLedger {
+            try JSONDecoder().decode(ActivationLedger.self, from: JSONEncoder().encode(value))
+        }
+        // v1 records from before bounded retries. A reply did not necessarily start the timer.
+        let legacy = """
+        {"version":1,"accounts":{
+          "first":{"slot":"primary_window","duration":604800,"attemptedAt":10,"outcome":"completed",
+                   "cycleReset":{"previousDeadline":300000,"observedAt":8}},
+          "second":{"slot":"primary_window","duration":604800,"attemptedAt":1,"outcome":"completed",
+                    "confirmed":12,"pending":{"deadline":12,"observedAt":5}}
+        }}
+        """
+        var ledger = try JSONDecoder().decode(ActivationLedger.self, from: Data(legacy.utf8))
+        precondition(!ledger.observe(sample(20, week), id: "first", now: date(20)))
+        precondition(!ledger.observe(sample(20, week), id: "first", now: date(500)))
+        precondition(!ledger.observe(sample(20, month), id: "second", now: date(20)))
+        ledger = try restart(ledger)
+        precondition(ledger.observe(sample(320, week), id: "first", now: date(320)),
+                     "two independent advancing resets after a legacy success permit one retry")
+        precondition(ledger.observe(sample(320, month), id: "second", now: date(320)),
+                     "a new 30-day window no longer gets stuck behind a 7-day record")
+        ledger.accounts["second"]?.outcome = .completed
+        ledger = try restart(ledger)
+        precondition(!ledger.observe(sample(620, month), id: "second", now: date(620)))
+        precondition(ledger.observe(sample(920, month), id: "second", now: date(920)))
+        for t in stride(from: 1220.0, through: 7220, by: 300) {
+            ledger = try restart(ledger)
+            precondition(!ledger.observe(sample(t, week), id: "first", now: date(t)))
+            precondition(!ledger.observe(sample(t, month), id: "second", now: date(t)))
+        }
+        precondition(!ledger.observe(sample(7300, month), id: "first", now: date(7300)))
+        precondition(ledger.observe(sample(7400, month), id: "first", now: date(7400)))
+        ledger.accounts["first"]?.outcome = .completed
+        precondition(!ledger.observe(sample(7500, month), id: "first", now: date(7500)))
+        precondition(ledger.observe(sample(7600, month), id: "first", now: date(7600)))
+        // Neither slot changes nor a flip back to another exhausted window buy more sends.
+        for (index, duration) in [month, week, month, week].enumerated() {
+            for step in 0..<4 {
+                let t = 8000.0 + Double(index * 10 + step)
+                precondition(!ledger.observe(sample(t, duration, slot: .secondary), id: "first", now: date(t)))
+            }
+            ledger = try restart(ledger)
+        }
+        for t in [9000.0, 9300.0] {
+            precondition(!ledger.observe(sample(t, week, end: 610000), id: "first", now: date(t)))
+        }
+        precondition(ledger.observe(sample(9600, week), id: "first", now: date(9600)),
+                     "a real fixed timer and a subsequent early reset open the next cycle")
+        ledger.accounts["first"]?.outcome = .completed
+        precondition(!ledger.observe(sample(9900, week), id: "first", now: date(9900)))
+        precondition(!ledger.observe(sample(10200, week, allowed: false), id: "first", now: date(10200)))
+        precondition(!ledger.observe(sample(10500, week), id: "first", now: date(10500)))
+        precondition(!ledger.observe(sample(10800, week, full: false), id: "first", now: date(10800)))
+        precondition(!ledger.observe(sample(11100, week), id: "first", now: date(11100)))
+        precondition(ledger.observe(sample(11400, week), id: "first", now: date(11400)))
+    }
     static func main() throws {
+        try checkRollingTimers()
         let identity = Identity(id: "id", email: "a@example.invalid", workspace: "workspace", plan: "pro")
         let base: [String: Any] = ["account_id": "workspace", "email": identity.email,
             "rate_limit": ["allowed": true, "limit_reached": false,
