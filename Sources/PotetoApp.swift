@@ -53,6 +53,26 @@ actor Monitor {
     }
     typealias Progress = @Sendable (Snapshot) async -> Void
     typealias Details = (AuthBundle, Usage) async -> Usage
+    enum Recovery { case transient, reconnected }
+    private struct ReadFailure {
+        let message: String
+        let retry: Recovery?
+        init(_ error: Error, allowRetry: Bool) {
+            message = publicError(error)
+            guard allowRetry else { retry = nil; return }
+            switch error {
+            case let url as URLError:
+                switch url.code {
+                case .timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                    retry = .transient
+                case .notConnectedToInternet: retry = .reconnected
+                default: retry = nil
+                }
+            case PotetoError.network: retry = .reconnected
+            default: retry = nil
+            }
+        }
+    }
     private let authURL: URL
     private let statusURL: URL
     private let activationURL: URL
@@ -74,7 +94,7 @@ actor Monitor {
     }
     private var loaded = false
     private var usages: [String: Usage] = [:]
-    private var errors: [String: String] = [:]
+    private var errors: [String: ReadFailure] = [:]
     private var activationNotes: [String: String] = [:]
     private var currentID: String?
     private var refreshing = false
@@ -135,7 +155,7 @@ actor Monitor {
             let identity = profile.identity
             return AccountView(id: identity.id, email: identity.email, workspace: identity.workspace,
                                current: identity.id == currentID, plan: identity.plan,
-                               usage: usages[identity.id], error: errors[identity.id], activationNote: activationNotes[identity.id],
+                               usage: usages[identity.id], error: errors[identity.id]?.message, activationNote: activationNotes[identity.id],
                                subscriptionExpiresAt: usages[identity.id]?.subscriptionExpiresAt)
         }.sorted { ($0.current ? 0 : 1, $0.email) < ($1.current ? 0 : 1, $1.email) }
         return Snapshot(accounts: accounts, refreshing: refreshing, error: lastError, loginRunning: loginRunning)
@@ -180,17 +200,23 @@ actor Monitor {
         case .claimed: return "等待确认重置时间"
         }
     }
-    // Keep verified, still-compatible details stable during a quota-only update.
-    // A completed detail request always replaces them, including an absent date.
-    private func quotaPreview(_ quota: Usage, id: String, readback: Bool = false) -> Usage {
-        guard let previous = usages[id], errors[id] == nil,
-              readback || (previous.plan == quota.plan && quota.checkedAt.timeIntervalSince(previous.checkedAt) < 600)
+    // An authoritative empty billing result replaces the date. Transport failures cannot.
+    private func keepingSubscription(_ quota: Usage, id: String, readback: Bool = false) -> Usage {
+        guard quota.subscriptionExpiresAt == nil, let previous = usages[id],
+              let plan = quota.plan, plan == previous.plan, plan.lowercased() != "free",
+              let end = previous.subscriptionExpiresAt, readback || end > (quota.activation?.serverTime ?? quota.checkedAt)
         else { return quota }
         var result = quota
+        result.subscriptionExpiresAt = end
+        result.subscriptionLookupFailed = quota.subscriptionLookupFailed ?? previous.subscriptionLookupFailed
+        return result
+    }
+    private func quotaPreview(_ quota: Usage, id: String, readback: Bool = false) -> Usage {
+        var result = keepingSubscription(quota, id: id, readback: readback)
+        guard let previous = usages[id], errors[id] == nil,
+              readback || (previous.plan == quota.plan && quota.checkedAt.timeIntervalSince(previous.checkedAt) < 600)
+        else { return result }
         let now = quota.activation?.serverTime ?? quota.checkedAt
-        if let end = previous.subscriptionExpiresAt, readback || end > now, result.subscriptionExpiresAt == nil {
-            result.subscriptionExpiresAt = end
-        }
         if let current = previous.resetAllowance, let fresh = result.resetAllowance,
            current.availableCount == fresh.availableCount, current.applicableCount == fresh.applicableCount,
            fresh.credits == nil, let credits = current.credits {
@@ -200,14 +226,18 @@ actor Monitor {
         }
         return result
     }
-    private func publish(_ usage: Usage, id: String, progress: Progress?) async {
+    private func publish(_ value: Usage, id: String, progress: Progress?) async {
+        let usage = value.subscriptionLookupFailed == true ? keepingSubscription(value, id: id) : value
         guard !closing, usages[id] != usage || errors[id] != nil else { return }
         usages[id] = usage; errors[id] = nil
         await progress?(view())
     }
-    private func failure(_ error: Error, id: String) {
-        usages[id]?.subscriptionExpiresAt = nil
-        errors[id] = publicError(error)
+    private func failure(_ error: Error, id: String, allowRetry: Bool = true) {
+        let failure = ReadFailure(error, allowRetry: allowRetry)
+        if failure.retry == nil || (usages[id]?.subscriptionExpiresAt ?? .distantPast) <= Date() {
+            usages[id]?.subscriptionExpiresAt = nil
+        }
+        errors[id] = failure
     }
 
     private enum ReadJob: Sendable {
@@ -230,7 +260,7 @@ actor Monitor {
     }
     // Only independent reads run together. Queue quota before optional billing
     // details so that a slow subscription request cannot hold up every account.
-    private func readAccounts(_ ordered: [Profile], progress: Progress?) async -> [String: AuthBundle] {
+    private func readAccounts(_ ordered: [Profile], allowRenewal: Bool, progress: Progress?) async -> [String: AuthBundle] {
         var fresh: [String: AuthBundle] = [:]
         var renewals: [Profile] = []
         await withTaskGroup(of: Reply.self) { group in
@@ -251,7 +281,7 @@ actor Monitor {
                     await publish(initial, id: profile.id, progress: progress)
                 case .details(let profile, let usage):
                     await publish(usage, id: profile.id, progress: progress)
-                case .failed(let profile, PotetoError.loginRequired) where profile.id != currentID:
+                case .failed(let profile, PotetoError.loginRequired) where allowRenewal && profile.id != currentID:
                     renewals.append(profile)
                 case .failed(let profile, let error):
                     failure(error, id: profile.id)
@@ -263,9 +293,14 @@ actor Monitor {
         // A renewed credential must be durably saved before it is used.
         for profile in renewals {
             guard !closing else { break }
+            let auth: AuthBundle
+            do { auth = try await renewed(profile.auth, mayRefresh: profile.id != currentID) }
+            catch {
+                failure(error, id: profile.id, allowRetry: false)
+                continue
+            }
+            guard !closing else { break }
             do {
-                let auth = try await renewed(profile.auth, mayRefresh: profile.id != currentID)
-                guard !closing else { break }
                 let quota = try await readUsage(auth)
                 guard !closing else { break }
                 fresh[profile.id] = auth
@@ -365,25 +400,49 @@ actor Monitor {
         if changed { try? ledger.save(activationURL) }
     }
 
+    private func saveStatus() -> Snapshot {
+        let result = view()
+        do { try PrivateFiles.write(JSONEncoder().encode(result), to: statusURL) }
+        catch { lastError = publicError(error); return view() }
+        return result
+    }
+
+    func recover(_ reason: Recovery, progress: Progress? = nil) async -> Snapshot {
+        let snapshot = view()
+        guard !refreshing, !switching, !loginRunning, !closing, lastError == nil else { return snapshot }
+        let targets = snapshot.accounts.filter { account in
+            if let failure = errors[account.id] {
+                return failure.retry == .transient || failure.retry == reason
+            }
+            return reason == .reconnected && (account.isStale() || account.usage == nil)
+        }
+        guard !targets.isEmpty else { return snapshot }
+        let ids = Set(targets.map(\.id))
+        let ordered = profiles.filter { ids.contains($0.id) }.sorted { $0.id == currentID && $1.id != currentID }
+        refreshing = true
+        await progress?(view())
+        // Drain the original batch before retiring its shared HTTP/2 connection.
+        await OfficialHTTP.session.reset()
+        _ = await readAccounts(ordered, allowRenewal: false, progress: progress)
+        refreshing = false
+        return saveStatus()
+    }
+
     func refresh(force: Bool = false, progress: Progress? = nil) async -> Snapshot {
         if refreshing || switching || loginRunning || closing { return view() }
         do { try capture(); lastError = nil } catch {
             lastError = publicError(error)
-            try? PrivateFiles.write(JSONEncoder().encode(view()), to: statusURL)
-            return view()
+            return saveStatus()
         }
         if !force && Date().timeIntervalSince(lastAttempt) < 290 { return view() }
         refreshing = true; lastAttempt = Date()
         await progress?(view())
         let ordered = profiles.sorted { $0.id == currentID && $1.id != currentID }
-        let fresh = await readAccounts(ordered, progress: progress)
+        let fresh = await readAccounts(ordered, allowRenewal: true, progress: progress)
         await observeActivations(ordered, fresh: fresh, progress: progress)
         refreshing = false
-        do {
-            try capture()
-            try PrivateFiles.write(JSONEncoder().encode(view()), to: statusURL)
-        } catch { lastError = publicError(error) }
-        return view()
+        do { try capture() } catch { lastError = publicError(error); return view() }
+        return saveStatus()
     }
     func switchAccount(_ id: String) async throws -> Snapshot {
         guard !refreshing && !switching && !loginRunning && !closing else { throw PotetoError.changed }
@@ -435,7 +494,16 @@ actor Monitor {
     }
 }
 
-func publicError(_ error: Error) -> String { (error as? PotetoError)?.errorDescription ?? "操作未完成，请稍后重试；未输出私有凭据。" }
+func publicError(_ error: Error) -> String {
+    if let url = error as? URLError {
+        switch url.code {
+        case .timedOut: return "网络请求超时，请稍后刷新。"
+        case .notConnectedToInternet: return "网络未连接，联网后自动刷新。"
+        default: return "网络请求失败，请稍后重试。"
+        }
+    }
+    return (error as? PotetoError)?.errorDescription ?? "操作未完成，请稍后重试。"
+}
 
 private func withProjectStateLock<T>(in directory: URL, _ operation: () throws -> T) throws -> T {
     let lock = try InstanceLock(directory.appendingPathComponent("project-state.lock"))
@@ -657,13 +725,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         panel.snapshot = latest
         themeCache = DesktopTheme.Cache()
     }
-    @objc private func wake() { refresh() }
+    @objc private func wake() {
+        if refreshTask != nil { reconnectPending = true }
+        else if online != false {
+            refresh(recoveryOnly: latest.accounts.contains { $0.error != nil })
+        }
+    }
     private func connectionChanged(_ connected: Bool) {
         let recovered = online == false && connected
         online = connected
         guard recovered, !terminating else { return }
         if refreshTask != nil { reconnectPending = true }
-        else if needsRecovery { refresh(force: true) }
+        else if needsRecovery { refresh(recoveryOnly: true) }
     }
     private var needsRecovery: Bool {
         latest.accounts.contains { $0.isStale() || $0.error != nil || $0.usage == nil }
@@ -693,23 +766,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func refresh(force: Bool = false, manual: Bool = false) {
+    private func refresh(force: Bool = false, manual: Bool = false, recoveryOnly: Bool = false) {
         guard !terminating, refreshTask == nil, !switching, login == nil else { return }
         if manual { panel.manualRefresh = true }
         refreshTask = Task { [weak self] in
             guard let self else { return }
-            let result = await monitor.refresh(force: force) { [weak self] snapshot in
+            let progress: Monitor.Progress = { [weak self] snapshot in
                 await self?.publishProgress(snapshot)
             }
+            var result: Snapshot
+            if recoveryOnly {
+                result = await monitor.recover(.reconnected, progress: progress)
+            } else {
+                result = await monitor.refresh(force: force, progress: progress)
+                if !terminating, online != false, reconnectPending || result.accounts.contains(where: { $0.error != nil }) {
+                    result = await monitor.recover(reconnectPending ? .reconnected : .transient, progress: progress)
+                }
+            }
+            reconnectPending = false
             refreshTask = nil
             if panel.manualRefresh { panel.manualRefresh = false }
             guard !terminating else { return }
             publishProgress(result)
             if popover.isShown, nativeCheck == nil { updateNativeAvailability(forOpening: false) }
-            if reconnectPending {
-                reconnectPending = false
-                if online == true && needsRecovery { refresh(force: true) }
-            }
         }
     }
     private func publishProgress(_ snapshot: Snapshot) {

@@ -62,6 +62,74 @@ func bundle(_ email: String, refresh: String = "fixture-refresh", refreshed: Str
 }
 @main
 struct MonitorTests {
+    static func checkNetworkRecovery(home: URL, authFile: URL, a: AuthBundle, b: AuthBundle) async throws {
+        var vault = Vault()
+        try vault.put(a, fromNative: true)
+        try vault.put(b)
+        let target = try b.identity.id
+        let source = try a.identity.id
+        let requests = Counter(), unaffected = Counter()
+        let now = Date()
+        let end = now.addingTimeInterval(86400)
+        let quota = Usage(plan: "pro", windows: [
+            UsageWindow(label: "Codex", durationMinutes: 300, remaining: 50, reset: nil, ordinary: true)
+        ], checkedAt: now)
+        let monitor = Monitor(authURL: authFile, statusURL: home.appendingPathComponent("network.json"),
+            load: { vault }, save: { _ in preconditionFailure("recovery wrote credentials") },
+            read: { auth in
+                if try auth.identity.id == source { await unaffected.increment(); return quota }
+                await requests.increment()
+                switch await requests.count {
+                case 2: throw URLError(.networkConnectionLost)
+                case 3: throw PotetoError.loginRequired
+                default: return quota
+                }
+            }, details: { auth, value in
+                var details = value
+                if (try? auth.identity.id) == target { details.subscriptionExpiresAt = end }
+                return details
+            }, renew: { _ in preconditionFailure("recovery attempted token renewal") })
+        _ = await monitor.refresh(force: true)
+        let failed = await monitor.refresh(force: true)
+        precondition(failed.accounts.first(where: { $0.id == target })?.subscriptionExpiresAt == end)
+        precondition(failed.accounts.first(where: { $0.id == source })?.subscriptionExpiresAt == nil)
+        let retry = await monitor.recover(.transient)
+        let denied = retry.accounts.first(where: { $0.id == target })
+        precondition(denied?.error == PotetoError.loginRequired.errorDescription && denied?.subscriptionExpiresAt == nil)
+        _ = await monitor.recover(.reconnected)
+        let attempted = await requests.count, other = await unaffected.count
+        precondition(attempted == 3 && other == 2, "recovery repeated a rejected or healthy account")
+
+        let reads = Counter()
+        let billing = Monitor(authURL: authFile, statusURL: home.appendingPathComponent("billing.json"),
+            load: { vault }, save: { _ in preconditionFailure("unexpected credential change") },
+            read: { auth in
+                if try auth.identity.id == target { return quota }
+                await reads.increment()
+                let n = await reads.count
+                return Usage(plan: n == 4 ? "plus" : "pro", windows: quota.windows,
+                             checkedAt: n == 6 ? end : now)
+            }, details: { auth, value in
+                guard (try? auth.identity.id) == source else { return value }
+                var details = value
+                switch await reads.count {
+                case 1, 3, 5, 7: details.subscriptionExpiresAt = end
+                case 2, 4, 6: details.subscriptionLookupFailed = true
+                default: break
+                }
+                return details
+            })
+        for i in 1...8 {
+            let result = await billing.refresh(force: true)
+            let account = result.accounts.first(where: { $0.id == source })
+            precondition(account?.error == nil && account?.usage?.ordinaryRemaining == 50)
+            precondition(account?.subscriptionExpiresAt == ([1, 2, 3, 5, 7].contains(i) ? end : nil),
+                         "cache only a compatible, unexpired date on a failed billing lookup")
+            precondition(result.accounts.first(where: { $0.id == target })?.subscriptionExpiresAt == nil)
+        }
+        print("poteto: recovery respects login errors, account isolation, plan changes and billing expiry")
+    }
+
     static func main() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("poteto-monitor-\(UUID().uuidString)")
         try PrivateFiles.directory(folder); defer { try? FileManager.default.removeItem(at: folder) }
@@ -74,6 +142,7 @@ struct MonitorTests {
         func fileIs(_ bundle: AuthBundle) throws -> Bool { try PrivateFiles.read(authFile) == bundle.data }
 
         try PrivateFiles.write(a.data, to: authFile)
+        try await checkNetworkRecovery(home: folder, authFile: authFile, a: a, b: b)
         let store = FakeVault(initial), gate = Gate(), count = Counter()
         let monitor = Monitor(authURL: authFile, statusURL: status, load: { store.value }, save: store.save,
                               read: { _ in await count.increment(); await gate.pause(); return use }, running: { false })

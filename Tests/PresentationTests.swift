@@ -8,15 +8,17 @@ actor PresentationUsage {
     private var remaining: Double = 71
     private var paused = false
     private var offline = false
-    private var timeouts: [String: Int] = [:]
+    private var failures: [String: Int] = [:]
+    private var failureCode = URLError.timedOut
     private var expiry: Date?
     private var waiting: CheckedContinuation<Void, Never>?
     func configure(remaining: Double, paused: Bool = false) {
         self.remaining = remaining; self.paused = paused
     }
     func setOffline(_ value: Bool) { offline = value }
-    func simulateTimeouts(_ ids: [String], attempts: Int = 1) {
-        timeouts = Dictionary(uniqueKeysWithValues: ids.map { ($0, attempts) })
+    func failReads(_ ids: [String], attempts: Int = 1, code: URLError.Code = .timedOut) {
+        failures = Dictionary(uniqueKeysWithValues: ids.map { ($0, attempts) })
+        failureCode = code
     }
     func setExpiry(_ date: Date?) { expiry = date }
     func read(_ id: String) async throws -> Usage {
@@ -26,9 +28,9 @@ actor PresentationUsage {
             paused = false
             await withCheckedContinuation { waiting = $0 }
         }
-        if let left = timeouts[id], left > 0 {
-            timeouts[id] = left - 1
-            throw URLError(.timedOut)
+        if let left = failures[id], left > 0 {
+            failures[id] = left - 1
+            throw URLError(failureCode)
         }
         let full = remaining == 100 ? ActivationObservation(slot: .primary, duration: 18000, usedPercent: 0,
             unstarted: true, allUnused: true, sendAllowed: true, absoluteReset: nil, serverTime: nil) : nil
@@ -280,7 +282,7 @@ struct PresentationTests {
         try await drainRefresh()
         let baseline = await usage.reads
         await usage.configure(remaining: 100, paused: true)
-        await usage.simulateTimeouts(ids)
+        await usage.failReads(ids)
         delegate.refreshPresentation()
         await usage.waitForRead()
         wake()
@@ -295,12 +297,12 @@ struct PresentationTests {
         try check(try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: statusURL)) == recovered,
                   "the recovered status reaches disk")
         await usage.configure(remaining: 72)
-        await usage.simulateTimeouts([ids[1]])
+        await usage.failReads([ids[1]])
         delegate.refreshPresentation()
         try await drainRefresh()
         try check(await usage.reads == baseline + 10 && quota(delegate.presentationLatest, 72),
                   "only the timed-out account gets one extra read")
-        await usage.simulateTimeouts(ids, attempts: 2)
+        await usage.failReads(ids, attempts: 2)
         delegate.refreshPresentation()
         try await drainRefresh()
         try check(await usage.reads == baseline + 16 && delegate.presentationLatest.accounts.allSatisfy {
@@ -312,6 +314,25 @@ struct PresentationTests {
         try await drainRefresh()
         try check(await usage.reads == baseline + 19 && quota(delegate.presentationLatest, 70),
                   "wake after failure bypasses the ordinary throttle")
+        await usage.configure(remaining: 69, paused: true)
+        await usage.failReads(ids, code: .notConnectedToInternet)
+        delegate.refreshPresentation()
+        await usage.waitForRead()
+        wake()
+        await usage.release()
+        try await drainRefresh()
+        try check(await usage.reads == baseline + 25 && quota(delegate.presentationLatest, 69),
+                  "a pending wake recovers an offline error even without a network path change")
+        await usage.configure(remaining: 68, paused: true)
+        delegate.refreshPresentation()
+        await usage.waitForRead()
+        wake()
+        delegate.simulateConnection(false)
+        delegate.simulateConnection(true)
+        await usage.release()
+        try await drainRefresh()
+        try check(await usage.reads == baseline + 28 && quota(delegate.presentationLatest, 68),
+                  "wake and reconnect do not replay successful reads")
         try check(saves == 0 && renewals == 0 && safetyReads == 0 && (try Data(contentsOf: authURL)) == auths[0].data,
                   "presentation and refresh do not renew, save or switch fixture credentials")
         try check(!app.windows.contains { $0 !== statusWindow && $0.isVisible }, "fixture never displays content windows")

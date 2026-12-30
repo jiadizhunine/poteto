@@ -299,6 +299,7 @@ struct Usage: Codable, Sendable, Equatable {
     var resetAllowance: ResetAllowance?
     var activation: ActivationObservation?
     var subscriptionExpiresAt: Date?
+    var subscriptionLookupFailed: Bool?
     var ordinaryRemaining: Double? { windows.lazy.filter(\.ordinary).map(\.remaining).min() }
     init(plan: String?, windows: [UsageWindow], checkedAt: Date, credits: CreditBalance? = nil, resetAllowance: ResetAllowance? = nil,
          activation: ActivationObservation? = nil, subscriptionExpiresAt: Date? = nil) {
@@ -549,6 +550,7 @@ enum OfficialHTTP {
     static let delegate = NoRedirect()
     static let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral; c.httpCookieStorage = nil; c.urlCache = nil
+        c.urlCredentialStorage = nil
         c.requestCachePolicy = .reloadIgnoringLocalCacheData; c.timeoutIntervalForRequest = 12; c.timeoutIntervalForResource = 20
         return URLSession(configuration: c, delegate: delegate, delegateQueue: nil)
     }()
@@ -582,6 +584,7 @@ enum OfficialHTTP {
         var request = accountRequest(accountCheck, access: access, workspace: owner.accountId)
         request.timeoutInterval = 8
         let (status, data) = try await self.request(request)
+        if status == 401 || status == 403 { throw PotetoError.loginRequired }
         guard status == 200 else { throw PotetoError.network }
         return try parseSubscriptionPeriodEnd(data, for: owner)
     }
@@ -598,7 +601,7 @@ enum OfficialHTTP {
         guard let validated = try? auth.validated, let access = validated.access else { return initial }
         let identity = validated.identity
         var usage = initial
-        async let subscription: Date? = try? readSubscription(validated, access: access)
+        async let subscription = readSubscription(validated, access: access)
         if let summary = usage.resetAllowance, summary.availableCount > 0, summary.credits == nil {
             let details = accountRequest(resetCredits, access: access, workspace: identity.workspace)
             // Optional expiry details must never turn a successful quota read into a failure.
@@ -606,7 +609,12 @@ enum OfficialHTTP {
                 usage.resetAllowance = (try? parseResetDetails(body, summary: summary, identity: identity)) ?? summary
             }
         }
-        usage.subscriptionExpiresAt = await subscription
+        usage.subscriptionExpiresAt = nil
+        usage.subscriptionLookupFailed = nil
+        do { usage.subscriptionExpiresAt = try await subscription }
+        catch is URLError { usage.subscriptionLookupFailed = true }
+        catch PotetoError.network { usage.subscriptionLookupFailed = true }
+        catch { return usage }
         return usage
     }
     static func refresh(_ auth: AuthBundle) async throws -> AuthBundle {
