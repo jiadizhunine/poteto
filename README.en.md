@@ -14,9 +14,9 @@ poteto shows usage and reset times for official Codex subscriptions and lets you
 
 ## Install
 
-**v1.1.2** · [Download DMG](https://github.com/jiadizhunine/poteto/releases/download/v1.1.2/poteto-v1.1.2-macos-universal.dmg) · [Download ZIP](https://github.com/jiadizhunine/poteto/releases/download/v1.1.2/poteto-v1.1.2-macos-universal.zip) · [Release notes](https://github.com/jiadizhunine/poteto/releases/tag/v1.1.2)
+**v1.1.3** · [Download DMG](https://github.com/jiadizhunine/poteto/releases/download/v1.1.3/poteto-v1.1.3-macos-universal.dmg) · [Download ZIP](https://github.com/jiadizhunine/poteto/releases/download/v1.1.3/poteto-v1.1.3-macos-universal.zip) · [Release notes](https://github.com/jiadizhunine/poteto/releases/tag/v1.1.3)
 
-Fixed an issue where some accounts still showed an unknown reset time after their quota refilled.
+Fixed a bug that could leave quota out of date and hide the subscription expiry date after your Mac woke from sleep.
 
 Both packages support Apple Silicon and Intel. Open the DMG or extract the ZIP, drag `poteto.app` to `/Applications` or `~/Applications`, and open it. To upgrade, quit poteto and replace the app in its original location.
 
