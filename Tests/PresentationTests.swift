@@ -8,21 +8,33 @@ actor PresentationUsage {
     private var remaining: Double = 71
     private var paused = false
     private var offline = false
+    private var timeouts: [String: Int] = [:]
+    private var expiry: Date?
     private var waiting: CheckedContinuation<Void, Never>?
     func configure(remaining: Double, paused: Bool = false) {
         self.remaining = remaining; self.paused = paused
     }
     func setOffline(_ value: Bool) { offline = value }
-    func read() async throws -> Usage {
+    func simulateTimeouts(_ ids: [String], attempts: Int = 1) {
+        timeouts = Dictionary(uniqueKeysWithValues: ids.map { ($0, attempts) })
+    }
+    func setExpiry(_ date: Date?) { expiry = date }
+    func read(_ id: String) async throws -> Usage {
         reads += 1
         if offline { throw PotetoError.network }
         if paused {
             paused = false
             await withCheckedContinuation { waiting = $0 }
         }
+        if let left = timeouts[id], left > 0 {
+            timeouts[id] = left - 1
+            throw URLError(.timedOut)
+        }
+        let full = remaining == 100 ? ActivationObservation(slot: .primary, duration: 18000, usedPercent: 0,
+            unstarted: true, allUnused: true, sendAllowed: true, absoluteReset: nil, serverTime: nil) : nil
         return Usage(plan: "pro", windows: [
             UsageWindow(label: "Codex", durationMinutes: 300, remaining: remaining, reset: nil, ordinary: true)
-        ], checkedAt: Date())
+        ], checkedAt: Date(), activation: full, subscriptionExpiresAt: expiry)
     }
     func waitForRead() async { while waiting == nil { await Task.yield() } }
     func release() { paused = false; waiting?.resume(); waiting = nil }
@@ -97,8 +109,9 @@ struct PresentationTests {
         let usage = PresentationUsage()
         var saves = 0, renewals = 0, safetyReads = 0
         let monitor = Monitor(authURL: authURL, statusURL: statusURL, load: { vault }, save: { _ in saves += 1 },
-            read: { _ in try await usage.read() }, renew: { auth in renewals += 1; return auth },
-            running: { safetyReads += 1; return false })
+            read: { auth in try await usage.read(auth.identity.id) }, renew: { auth in renewals += 1; return auth },
+            running: { safetyReads += 1; return false },
+            activate: { _, _ in preconditionFailure("recovery must not send an activation") })
         let delegate = AppDelegate(monitor: monitor)
         var nativeReads = 0, startupReads = 0, screenReads = 0, themeReads = 0
         var nativeRunning = false, startup = false
@@ -249,6 +262,56 @@ struct PresentationTests {
                   quota(state.snapshot, 37) && state.settings, "the host is rebuilt on demand")
         _ = try geometry(delegate)
         try check(await usage.reads == 18, "rebuilding the host does not trigger any network reads")
+        let ids = try auths.map { try $0.identity.id }
+        func wake() {
+            NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: NSWorkspace.shared)
+        }
+        func drainRefresh() async throws {
+            for _ in 0..<3 {
+                guard let task = delegate.presentationRefreshTask else { return }
+                await task.value
+            }
+            try check(delegate.presentationRefreshTask == nil, "recovery did not stop")
+        }
+        let expiry = Date().addingTimeInterval(86400)
+        await usage.setExpiry(expiry)
+        await usage.configure(remaining: 75)
+        delegate.refreshPresentation()
+        try await drainRefresh()
+        let baseline = await usage.reads
+        await usage.configure(remaining: 100, paused: true)
+        await usage.simulateTimeouts(ids)
+        delegate.refreshPresentation()
+        await usage.waitForRead()
+        wake()
+        wake()
+        await usage.release()
+        try await drainRefresh()
+        let recovered = delegate.presentationLatest
+        print("poteto: wake recovery \(recovered.accounts.filter { $0.error == nil && $0.usage?.ordinaryRemaining == 100 }.count)/3")
+        try check(quota(recovered, 100) && delegate.presentationTitle == "🥔 100%",
+                  "wake during a timed-out refresh must recover on a continuously online path")
+        try check(await usage.reads == baseline + 6, "two wake notifications coalesce into one recovery")
+        try check(try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: statusURL)) == recovered,
+                  "the recovered status reaches disk")
+        await usage.configure(remaining: 72)
+        await usage.simulateTimeouts([ids[1]])
+        delegate.refreshPresentation()
+        try await drainRefresh()
+        try check(await usage.reads == baseline + 10 && quota(delegate.presentationLatest, 72),
+                  "only the timed-out account gets one extra read")
+        await usage.simulateTimeouts(ids, attempts: 2)
+        delegate.refreshPresentation()
+        try await drainRefresh()
+        try check(await usage.reads == baseline + 16 && delegate.presentationLatest.accounts.allSatisfy {
+            $0.isStale() && $0.usage?.ordinaryRemaining == 72 && $0.subscriptionExpiresAt == expiry &&
+                $0.error?.contains("超时") == true && $0.error?.contains("凭据") == false
+        }, "persistent timeout stops after one retry and keeps dated results")
+        await usage.configure(remaining: 70)
+        wake()
+        try await drainRefresh()
+        try check(await usage.reads == baseline + 19 && quota(delegate.presentationLatest, 70),
+                  "wake after failure bypasses the ordinary throttle")
         try check(saves == 0 && renewals == 0 && safetyReads == 0 && (try Data(contentsOf: authURL)) == auths[0].data,
                   "presentation and refresh do not renew, save or switch fixture credentials")
         try check(!app.windows.contains { $0 !== statusWindow && $0.isVisible }, "fixture never displays content windows")
